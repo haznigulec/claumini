@@ -248,3 +248,7 @@ Tools change; run `agy models` and try the smoke test again after updates.
 | `skills/claumini/SKILL.md` | The skill Claude reads: roles, setup, a separate Claude account, asking Gemini, trustworthy answers, unattended Claude, building a local panel, pitfalls |
 | `skills/claumini/scripts/ask_gemini.mjs` | The helper: media to JSON answers, and image generation |
 | `examples/video-review/` | The example local panel: Gemini watches, Claude plans |
+
+## License
+
+[MIT](LICENSE)
