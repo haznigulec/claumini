@@ -2,7 +2,6 @@
 
 <h1 align="center">Claumini</h1>
 
-<p align="center"><i>Van Gogh lost an ear and kept painting. Claude can't hear either, so we gave it Gemini's ears and eyes.<br>The icon was painted by Gemini through Claumini's own helper script.</i></p>
 
 **Claude + Gemini: an engineer with eyes and ears.**
 
