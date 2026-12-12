@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video review: Gemini watches, Claude plans</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 16px; color: #1d1b18; background: #faf8f4; }
+  input { width: 100%; padding: 10px; font: inherit; box-sizing: border-box; }
+  button { margin-top: 10px; padding: 10px 16px; font: inherit; cursor: pointer; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #1d1b18; outline-offset: 2px; }
+  .card { background: #fff; border: 1px solid #e3ddd3; border-radius: 10px; padding: 16px; margin-top: 16px; }
+  .moment { border-top: 1px solid #eee; padding: 8px 0; } .problem { color: #9a2f22; }
+  pre { white-space: pre-wrap; font: inherit; } .muted { color: #6b645b; }
+</style>
+</head>
+<body>
+<h1>Video review</h1>
+<p class="muted">Gemini watches the video and reports what happens. Claude turns the problems into a task list.</p>
+<label for="path">Path of a video on this computer</label>
+<input id="path" placeholder="C:\videos\demo.mp4">
+<button id="watch">Ask Gemini to watch</button>
+<div id="report"></div>
+<div id="tasks"></div>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const api = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-panel': '1' }, body: JSON.stringify(body) })
+  .then(async (r) => { const j = await r.json(); if (!r.ok) throw new Error(j.error); return j; });
+let report = null;
+$('#watch').onclick = async (e) => {
+  e.target.disabled = true; $('#report').innerHTML = '<p class="muted">Gemini is watching…</p>'; $('#tasks').innerHTML = '';
+  try {
+    report = await api('/api/review', { path: $('#path').value.trim() });
+    $('#report').innerHTML = `<div class="card"><h2>What Gemini saw</h2><p>${esc(report.summary)}</p>${report.moments.map((m) =>
+      `<div class="moment"><b>${esc(m.time)}</b> ${esc(m.what)}${m.problem ? `<div class="problem">${esc(m.problem)}</div>` : ''}</div>`).join('')}
+      <button id="plan">Ask Claude for a task list</button></div>`;
+    $('#plan').onclick = async (e2) => {
+      e2.target.disabled = true; $('#tasks').innerHTML = '<p class="muted">Claude is planning…</p>';
+      try { const t = await api('/api/tasks', { report }); $('#tasks').innerHTML = `<div class="card"><h2>Tasks from Claude</h2><pre>${esc(t.tasks)}</pre></div>`; }
+      catch (err) { $('#tasks').innerHTML = `<p class="problem">${esc(err.message)}</p>`; }
+      e2.target.disabled = false;
+    };
+  } catch (err) { $('#report').innerHTML = `<p class="problem">${esc(err.message)}</p>`; }
+  e.target.disabled = false;
+};
+</script>
+</body>
+</html>
