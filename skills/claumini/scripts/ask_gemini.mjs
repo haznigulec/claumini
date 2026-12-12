@@ -115,7 +115,7 @@ function runAgy(args, cwd, minutes) {
     });
     active.child = child;
     const ms = minutes * 60000;
-    let out = '', err = '', timedOut = false, settled = false, scanned = 0, answered = false;
+    let out = '', err = '', timedOut = false, settled = false, scanned = 0, answered = false, lingered = false;
     const timers = [];
     const done = (result) => {
       if (settled) return;
@@ -137,7 +137,12 @@ function runAgy(args, cwd, minutes) {
         if (line.startsWith('{')) try { v = JSON.parse(line); } catch { /* a log line */ }
         if (isEnvelope(v)) {
           answered = true;
-          timers.push(setTimeout(() => { killTree(child, 'SIGTERM'); done({ code: 0 }); }, Math.min(30000, Math.max(1000, ms / 2))));
+          // Stop it then, and wait until it is gone (at most 5 seconds): on Windows its folder cannot be removed before.
+          timers.push(setTimeout(() => {
+            lingered = true;
+            killTree(child, 'SIGTERM');
+            timers.push(setTimeout(() => { killTree(child, 'SIGKILL'); done({ code: 0 }); }, 5000));
+          }, Math.min(30000, Math.max(1000, ms / 2))));
         }
       }
     });
@@ -149,9 +154,10 @@ function runAgy(args, cwd, minutes) {
       timers.push(setTimeout(() => { killTree(child, 'SIGKILL'); done({ code: null }); }, 5000));
     }, ms + Math.min(60000, Math.max(2000, ms))));
     child.on('error', (e) => done({ code: null, spawnError: e }));
-    child.on('close', (code) => done({ code }));
+    // A run that answered and then had to be stopped still counts as finished.
+    child.on('close', (code) => done({ code: lingered ? 0 : code }));
     // Something agy started may keep the output open after agy itself has exited.
-    child.on('exit', (code) => timers.push(setTimeout(() => done({ code }), 2000)));
+    child.on('exit', (code) => timers.push(setTimeout(() => done({ code: lingered ? 0 : code }), 2000)));
   });
 }
 
@@ -235,7 +241,7 @@ function diagnose(r, env, minutes) {
 // --- Files and folders ------------------------------------------------------------------------------------------------
 // A leftover temporary folder is harmless; never let cleaning up hide the real result.
 function removeFolder(dir) {
-  try { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } catch { /* Windows can hold a folder briefly */ }
+  try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* Windows can hold a folder briefly */ }
 }
 
 function newRunFolder() {

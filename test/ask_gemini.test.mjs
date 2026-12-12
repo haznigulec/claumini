@@ -303,6 +303,7 @@ test('comes back with the answer when agy does not exit after answering', () => 
   const r = ask(['--timeout', '0.01', '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'linger' });
   assert.equal(r.code, 0, r.err);
   assert.equal(r.json().answer, 'fine');
+  assert.deepEqual(readdirSync(runs), [], 'agy is gone before its folder is removed, so the folder goes too (Windows)');
 });
 
 test('asks for every file to be opened, in plan mode with a sandbox and a time limit in seconds', () => {
@@ -356,7 +357,8 @@ test("finds an image that agy kept in its own conversation folder", () => {
 test('runs one agy at a time, and takes over a lock whose process is gone', async () => {
   const times = path.join(work, 'times.jsonl');
   rmSync(times, { force: true });
-  const env = { ...process.env, AGY: FAKE, CLAUMINI_TMP: runs, FAKE_AGY_MODE: 'slow', FAKE_AGY_TIMES: times, FAKE_AGY_DELAY_MS: '700' };
+  const own = path.join(work, 'lock-runs');
+  const env = { ...process.env, AGY: FAKE, CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow', FAKE_AGY_TIMES: times, FAKE_AGY_DELAY_MS: '700' };
   const input = file('a.wav');
   const start = () => new Promise((resolve) => {
     const child = spawn(process.execPath, [ASK, '--prompt', 'x', input], { env });
@@ -372,9 +374,11 @@ test('runs one agy at a time, and takes over a lock whose process is gone', asyn
   const [first, second] = readFileSync(times, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).sort((x, y) => x.start - y.start);
   assert.ok(second.start >= first.end, 'the second run started only after the first had finished');
 
+  assert.deepEqual(readdirSync(own), [], 'both runs removed their folders and the lock');
+
   const gone = spawnSync(process.execPath, ['-e', '']).pid;
-  writeFileSync(path.join(runs, 'agy.lock'), JSON.stringify({ pid: gone, since: Date.now() }));
-  const r = ask(['--prompt', 'x', input]);
+  writeFileSync(path.join(own, 'agy.lock'), JSON.stringify({ pid: gone, since: Date.now() }));
+  const r = ask(['--prompt', 'x', input], { CLAUMINI_TMP: own });
   assert.equal(r.code, 0, r.err);
-  assert.deepEqual(readdirSync(runs), [], 'the lock is gone afterwards');
+  assert.deepEqual(readdirSync(own), [], 'the lock is gone afterwards');
 });
