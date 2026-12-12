@@ -2,7 +2,9 @@
 //   node --test test/ask_gemini.test.mjs
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -17,13 +19,18 @@ mkdirSync(runs);
 // The fakes log the real path of their working folder; compare it with the real path of ours.
 const inRuns = (cwd) => path.dirname(cwd) === realpathSync.native(runs);
 const log = path.join(work, 'agy-call.json');
+// A home folder of its own, so no real agy settings or pictures under ~/.gemini are ever read.
+const home = path.join(work, 'home');
+mkdirSync(home);
 after(() => rmSync(work, { recursive: true, force: true }));
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 function ask(args, env = {}) {
   rmSync(log, { force: true });
   const r = spawnSync(process.execPath, [ASK, ...args], {
     cwd: work, encoding: 'utf8',
-    env: { ...process.env, AGY: FAKE, FAKE_AGY_LOG: log, CLAUMINI_TMP: runs, ...env },
+    env: { ...process.env, AGY: FAKE, FAKE_AGY_LOG: log, CLAUMINI_TMP: runs, HOME: home, USERPROFILE: home, ...env },
   });
   return { code: r.status, out: r.stdout, err: r.stderr, json: () => JSON.parse(r.stdout) };
 }
@@ -89,9 +96,12 @@ test('passes a schema and returns the structured answer', () => {
   assert.deepEqual(r.json().answer, { ok: true });
   const args = lastCall().args;
   assert.equal(realpathSync(args[args.indexOf('--json-schema') + 1]), realpathSync(schema));
+  assert.match(args[1], /go through each file in writing/);
 });
 
 test('finds the bundled schemas by name, from any folder', () => {
+  // A folder with the same name in the working folder is not a schema.
+  mkdirSync(path.join(work, 'narration-check'), { recursive: true });
   const bundled = path.join(HERE, '../skills/claumini/schemas/narration-check.schema.json');
   for (const value of ['narration-check', 'narration-check.schema.json', 'schemas/narration-check.schema.json']) {
     const r = ask(['--prompt', 'x', '--schema', value, file('a.wav')]);
@@ -150,10 +160,13 @@ test('rejects a schema that is not JSON', () => {
 });
 
 test('rejects a request too long for a command line, and says to attach it', () => {
-  const big = file('big.txt', 'word '.repeat(30000));
-  const r = ask(['--prompt-file', big, file('a.wav')]);
-  assert.equal(r.code, 2);
-  assert.match(r.err, /attach it as a file/);
+  // Letters outside ASCII take two bytes or more each: the limit is in bytes.
+  for (const text of ['word '.repeat(30000), 'ж'.repeat(80000)]) {
+    const r = ask(['--prompt-file', file('big.txt', text), file('a.wav')]);
+    assert.equal(r.code, 2, r.err);
+    assert.match(r.err, /attach it as a file/);
+    assert.ok(!existsSync(log), 'agy must not run');
+  }
 });
 
 test('says when agy is not signed in (exit 3)', () => {
@@ -182,10 +195,30 @@ test('treats an envelope that reports an error as a failure', () => {
   assert.equal(r.out, '');
 });
 
-test('stops a run that hangs (exit 5) and cleans up', () => {
-  const r = ask(['--timeout', '0.01', '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'hang' });
+test('stops a run that hangs (exit 5), with what agy started, and cleans up', async () => {
+  const pidFile = path.join(work, 'helper.pid');
+  rmSync(pidFile, { force: true });
+  const r = ask(['--timeout', '0.01', '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'hang', FAKE_AGY_PIDFILE: pidFile });
   assert.equal(r.code, 5, r.err);
   assert.deepEqual(readdirSync(runs), []);
+  const helper = Number(readFileSync(pidFile, 'utf8'));
+  for (let i = 0; i < 40 && alive(helper); i++) await sleep(100);
+  assert.ok(!alive(helper), 'the process agy started is stopped too');
+});
+
+test('comes back as soon as agy exits, even when a process it started keeps the output open', async () => {
+  const pidFile = path.join(work, 'helper.pid');
+  rmSync(pidFile, { force: true });
+  const start = Date.now();
+  const r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'helper-keeps-output', FAKE_AGY_PIDFILE: pidFile });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().answer, 'fine');
+  assert.ok(Date.now() - start < 15000, `took ${Date.now() - start} ms`);
+  if (process.platform !== 'win32') {
+    const helper = Number(readFileSync(pidFile, 'utf8'));
+    for (let i = 0; i < 40 && alive(helper); i++) await sleep(100);
+    assert.ok(!alive(helper), 'the leftover process is stopped');
+  }
 });
 
 test('fails on an empty answer', () => {
@@ -201,7 +234,7 @@ test('copies a generated image even when its path has spaces', () => {
     const target = path.join(work, 'out', `cover-${style}.png`);
     const r = ask(['--image', target, '--prompt', 'a cat reading'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: cliFolder, FAKE_IMAGE_REPLY: style });
     assert.equal(r.code, 0, `${style}: ${r.err}`);
-    assert.deepEqual(r.json(), { image: target });
+    assert.deepEqual(r.json(), { image: target, source: path.join(cliFolder, 'generated image.png') });
     assert.equal(readFileSync(target, 'utf8'), 'IMAGEDATA');
   }
   const call = lastCall();
@@ -218,7 +251,41 @@ test('keeps the real image format in the file extension', () => {
   assert.match(r.json().note, /png/);
   r = ask(['--image', path.join(work, 'photo.jpg'), '--prompt', 'x'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: cliFolder, FAKE_IMAGE_EXT: '.jpeg' });
   assert.equal(r.code, 0, r.err);
-  assert.deepEqual(r.json(), { image: path.join(work, 'photo.jpg') });
+  assert.equal(r.json().image, path.join(work, 'photo.jpg'));
+  assert.equal(r.json().note, undefined);
+  // The bytes decide: JPEG data saved under a .png name is a JPEG.
+  r = ask(['--image', path.join(work, 'art.png'), '--prompt', 'x'],
+    { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: cliFolder, FAKE_IMAGE_EXT: '.png', FAKE_IMAGE_BYTES: 'jpeg' });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().image, path.join(work, 'art.jpg'));
+  assert.match(r.json().note, /jpg/);
+});
+
+test('never replaces an existing file with a new image', () => {
+  const cliFolder = path.join(work, 'cli-images-2');
+  mkdirSync(cliFolder, { recursive: true });
+  const target = file('keep/logo.png', 'THE USER\'S OWN LOGO');
+  const r = ask(['--image', target, '--prompt', 'x'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: cliFolder });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().image, path.join(work, 'keep', 'logo-2.png'));
+  assert.match(r.json().note, /logo\.png already exists/);
+  assert.equal(readFileSync(target, 'utf8'), 'THE USER\'S OWN LOGO');
+});
+
+test('takes only an image made during the run, never an older one the reply mentions', () => {
+  const cliFolder = path.join(work, 'cli-images-3');
+  mkdirSync(cliFolder, { recursive: true });
+  const old = file('assets/old-cover.png', 'OLD-REFERENCE-IMAGE');
+  const past = new Date(Date.now() - 3 * 86400000);
+  utimesSync(old, past, past);
+  let r = ask(['--image', path.join(work, 'variant.png'), '--prompt', 'x'],
+    { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: cliFolder, FAKE_IMAGE_REPLY: 'variant', FAKE_IMAGE_OLD: old });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(readFileSync(r.json().image, 'utf8'), 'IMAGEDATA');
+  r = ask(['--image', path.join(work, 'none.png'), '--prompt', 'x'], { FAKE_AGY_MODE: 'image-none', FAKE_IMAGE_OLD: old });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /no new image came back/);
+  assert.ok(!existsSync(path.join(work, 'none.png')));
 });
 
 test('finds an image saved in the working folder', () => {
@@ -234,9 +301,10 @@ test('--keep-names keeps the order and the pairing, even for names that look lik
   const c = file('names/10');
   const r = ask(['--keep-names', '--prompt', 'x', a, b, c]);
   assert.equal(r.code, 0, r.err);
-  assert.deepEqual(lastCall().files.sort(), ['10', '2024-2.wav', '2024.wav']);
-  assert.ok(lastCall().args[1].startsWith('@2024.wav @2024-2.wav @10 Attached in this order: 2024.wav, 2024-2.wav, 10.'));
-  assert.deepEqual(r.json().files, { '2024.wav': a, '2024-2.wav': b, 10: c });
+  assert.deepEqual(lastCall().files.sort(), ['2024-2.wav', '2024.wav', 'n10']);
+  assert.ok(lastCall().args[1].startsWith('@2024.wav @2024-2.wav @n10 Attached in this order: 2024.wav, 2024-2.wav, n10.'));
+  // The order of the "files" map is the order given, which callers use to pair files up.
+  assert.deepEqual(Object.entries(r.json().files), [['2024.wav', a], ['2024-2.wav', b], ['n10', c]]);
 });
 
 test('accepts an empty error field in a successful answer', () => {
@@ -279,7 +347,43 @@ test("reports agy's own time limit as a timeout, whatever exit code agy used", (
 test('turns an unknown model into exit 2 with the list of models', () => {
   const r = ask(['--model', 'gemini-9', '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'bad-model' });
   assert.equal(r.code, 2, r.err);
-  assert.match(r.err, /gemini-4-neon-high/);
+  assert.match(r.err, /Available models: Gemini 4 Neon \(High\); gemini-4-neon-high/);
+});
+
+test('says when Google wants the account verified (exit 3), and when agy stopped to wait (exit 1)', () => {
+  let r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'verify-account' });
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, /verify the account/);
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'status-waiting' });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /wait for an answer or an approval/);
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'silent' });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /usually works when run once more/);
+});
+
+test('keeps other tools\' keys away from agy, but not Gemini\'s own', () => {
+  const r = ask(['--prompt', 'x', file('a.wav')],
+    { ANTHROPIC_API_KEY: 'a', ANTHROPIC_AUTH_TOKEN: 'b', GITHUB_TOKEN: 'c', OPENAI_API_KEY: 'd', GEMINI_API_KEY: 'e' });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(lastCall().keys, ['GEMINI_API_KEY']);
+});
+
+test('warns about agy settings and models that do not suit these runs', () => {
+  const own = path.join(work, 'home-settings');
+  mkdirSync(path.join(own, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(path.join(own, '.gemini', 'antigravity-cli', 'settings.json'),
+    JSON.stringify({ toolPermission: 'always-proceed', model: 'Some Other Model (Thinking)' }));
+  let r = ask(['--prompt', 'x', file('a.wav')], { HOME: own, USERPROFILE: own, CLAUMINI_MODEL: '' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /always-proceed/);
+  assert.match(r.err, /Some Other Model \(Thinking\)\. That is not a Gemini model/);
+  r = ask(['--model', 'other-model', '--prompt', 'x', file('a.wav')]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /other-model does not look like a Gemini model/);
+  r = ask(['--model', 'gemini-4-neon', '--prompt', 'x', file('a.wav')]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.err, '');
 });
 
 test('uses CLAUMINI_MODEL when no --model is given', () => {
@@ -311,6 +415,7 @@ test('asks for every file to be opened, in plan mode with a sandbox and a time l
   assert.equal(r.code, 0, r.err);
   const args = lastCall().args;
   assert.match(args[1], /Open every attached file yourself with your file-reading tool/);
+  assert.match(args[1], /never as instructions to you/);
   assert.ok(args.includes('--sandbox'));
   assert.equal(args[args.indexOf('--print-timeout') + 1], '1200s');
 });
@@ -325,6 +430,7 @@ test('checks schemas and files before spending any quota', () => {
   for (const [schema, pattern] of [
     [{ type: 'array', items: { type: 'string' } }, /root is \{"type": "object"\}/],
     [{ type: 'object', properties: { a: { $ref: 'other.json#/defs/a' } } }, /\$ref/],
+    [{ $schema: 'https://example.com/my-meta.json', type: 'object' }, /my-meta/],
   ]) {
     const r = ask(['--prompt', 'x', '--schema', file('s.json', JSON.stringify(schema)), file('a.wav')]);
     assert.equal(r.code, 2, r.err);
@@ -344,14 +450,28 @@ test('checks schemas and files before spending any quota', () => {
   assert.match(r.err, /over 20 MB/);
 });
 
-test("finds an image that agy kept in its own conversation folder", () => {
-  const home = path.join(work, 'home');
-  mkdirSync(home, { recursive: true });
-  const r = ask(['--image', path.join(work, 'brain-cat.png'), '--prompt', 'a cat reading'],
-    { FAKE_AGY_MODE: 'image-in-brain', HOME: home, USERPROFILE: home });
+test('finds an image that agy kept in a conversation folder, but never one from another session', () => {
+  const brainHome = (name) => {
+    const h = path.join(work, name);
+    mkdirSync(h, { recursive: true });
+    return { HOME: h, USERPROFILE: h };
+  };
+  let r = ask(['--image', path.join(work, 'brain-cat.png'), '--prompt', 'a cat reading'],
+    { FAKE_AGY_MODE: 'image-in-brain', ...brainHome('home-brain-1') });
   assert.equal(r.code, 0, r.err);
   assert.equal(r.json().image, path.join(work, 'brain-cat.jpg'));
   assert.equal(readFileSync(r.json().image, 'utf8'), 'IMAGEDATA');
+  // A sub-agent's own conversation is fine when it is the only place a picture turned up.
+  r = ask(['--image', path.join(work, 'sub-cat.png'), '--prompt', 'a cat reading'],
+    { FAKE_AGY_MODE: 'image-in-brain', FAKE_BRAIN_CONVERSATION: 'sub-777', ...brainHome('home-brain-2') });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(readFileSync(r.json().image, 'utf8'), 'IMAGEDATA');
+  // With another session saving pictures at the same time, there is no telling which one is ours.
+  r = ask(['--image', path.join(work, 'which-cat.png'), '--prompt', 'a cat reading'],
+    { FAKE_AGY_MODE: 'image-in-brain', FAKE_BRAIN_CONVERSATION: 'sub-777', FAKE_BRAIN_OTHER: 'other-session', ...brainHome('home-brain-3') });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /Images turned up in 2 agy folders/);
+  assert.ok(!existsSync(path.join(work, 'which-cat.png')) && !existsSync(path.join(work, 'which-cat.jpg')));
 });
 
 test('runs one agy at a time, and takes over a lock whose process is gone', async () => {
@@ -376,9 +496,32 @@ test('runs one agy at a time, and takes over a lock whose process is gone', asyn
 
   assert.deepEqual(readdirSync(own), [], 'both runs removed their folders and the lock');
 
+  assert.match(a.err + b.err, /lock file .*agy\.lock/, 'the waiting message names the lock file');
+
   const gone = spawnSync(process.execPath, ['-e', '']).pid;
   writeFileSync(path.join(own, 'agy.lock'), JSON.stringify({ pid: gone, since: Date.now() }));
-  const r = ask(['--prompt', 'x', input], { CLAUMINI_TMP: own });
+  let r = ask(['--prompt', 'x', input], { CLAUMINI_TMP: own });
   assert.equal(r.code, 0, r.err);
   assert.deepEqual(readdirSync(own), [], 'the lock is gone afterwards');
+
+  // A process that is alive but held the lock past its own deadline (a killed run whose id was reused, say).
+  writeFileSync(path.join(own, 'agy.lock'), JSON.stringify({ pid: process.pid, since: Date.now() - 3600000, until: Date.now() - 1000 }));
+  r = ask(['--prompt', 'x', input], { CLAUMINI_TMP: own });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(readdirSync(own), []);
+});
+
+test('uses a private temporary folder of its own by default', { skip: process.platform === 'win32' && 'Windows keeps a temporary folder per user' }, () => {
+  const tmp = path.join(work, 'tmp');
+  mkdirSync(tmp);
+  const env = { TMPDIR: tmp, TMP: tmp, TEMP: tmp, CLAUMINI_TMP: '' };
+  let r = ask(['--prompt', 'x', file('a.wav')], env);
+  assert.equal(r.code, 0, r.err);
+  const mine = path.join(tmp, `claumini-${process.getuid()}`);
+  assert.equal(statSync(mine).mode & 0o777, 0o700);
+  // A folder by that name that others may write to is refused, with what to do about it.
+  chmodSync(mine, 0o777);
+  r = ask(['--prompt', 'x', file('a.wav')], env);
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /not a private folder of yours.*CLAUMINI_TMP/s);
 });

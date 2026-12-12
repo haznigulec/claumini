@@ -10,14 +10,19 @@
 // --control        a recording whose exact words you know, and --control-text with those words. Every run changes one
 //                  word of that text and sends the pair along in a random position. If Gemini does not report the
 //                  changed word, it was not listening closely: exit code 7, and the batch should be asked again.
-// --confirm        a second render of the same text. Both takes are checked; a finding of the first take is
-//                  "confirmed" when the second take has it too. Fix the cause of confirmed findings; a finding in one
-//                  take only is usually a one-off glitch, fixed by rendering that take again.
+// --confirm        a second render of the same text, made independently: with another seed, or another run of an
+//                  engine that has none. (With the same seed, the engine repeats its own glitch, and the repeat proves
+//                  nothing.) Both takes are checked; a finding of the first take is "confirmed" when the second take
+//                  has it too. Fix the cause of confirmed findings; a finding in one take only is usually a one-off
+//                  glitch, fixed by rendering that take again.
 // --model, --timeout are passed on to ask_gemini.mjs.
 //
 // Prints one JSON object:
 //   {"status": "ok" | "problems" | "could_not_check", "findings": [...], "unsure": [...],
-//    "control": {"caught": true, "takes": [...]}, "second_take_only": [...]}
+//    "control": {"caught": true, "false_alarms": 0, "takes": [...]}, "second_take_only": [...]}
+// "status" is "problems" whenever there are findings, whatever verdict Gemini gave. "false_alarms" counts what Gemini
+// reported in the control recording besides the planted mistake: that recording says exactly its text, so each one is
+// a mistake of Gemini's, and a few of them mean the findings deserve a careful listen.
 // Exit codes: 0 the check ran (read "status"), 7 Gemini missed the planted mistake, others as in ask_gemini.mjs
 // (6 there means Google suspended the account: stop everything).
 import { spawn } from 'node:child_process';
@@ -76,7 +81,8 @@ function ask(files, prompt, opts) {
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
     child.on('error', (e) => resolve({ code: 1, out, err: e.message }));
-    child.on('close', (code) => resolve({ code, out, err }));
+    // A signal leaves no exit code; that is a failure too, not a success.
+    child.on('close', (code, signal) => resolve({ code: code ?? 1, out, err: err || (signal ? `ask_gemini.mjs was stopped by ${signal}` : '') }));
   });
 }
 
@@ -107,11 +113,15 @@ async function checkTake(recording, opts) {
     if (!byRole.target) throw new Stop(1, `Gemini did not report on ${recording}: ${r.out.slice(0, 500)}`);
     const take = { recording, verdict: byRole.target.verdict, findings: byRole.target.findings || [], unsure: answer.unsure || [] };
     if (planted) {
-      const c = byRole.control;
-      const mentions = (f, word) => fold(`${f.heard} ${f.expected} ${f.note || ''}`).includes(fold(word));
-      const caught = Boolean(c && c.verdict === 'problems'
-        && (c.findings || []).some((f) => mentions(f, planted.written) || mentions(f, planted.spoken)));
-      take.control = { recording: opts.control, says: planted.spoken, text_says: planted.written, caught };
+      const found = byRole.control && Array.isArray(byRole.control.findings) ? byRole.control.findings : [];
+      // A finding catches the planted mistake when it names either word as a whole word ("heavy", not "heavyweight").
+      const word = (w) => new RegExp(`(?<![\\p{L}\\p{N}])${fold(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'u');
+      const spoken = word(planted.spoken), written = word(planted.written);
+      const isPlanted = (f) => { const t = fold(`${f.heard} ${f.expected} ${f.note || ''}`); return spoken.test(t) || written.test(t); };
+      take.control = {
+        recording: opts.control, says: planted.spoken, text_says: planted.written,
+        caught: found.some(isPlanted), false_alarms: found.filter((f) => !isPlanted(f)),
+      };
     }
     return take;
   } finally {
@@ -151,12 +161,21 @@ async function main() {
   const takes = [await checkTake(positionals[0], opts)];
   if (opts.confirm) takes.push(await checkTake(opts.confirm, opts));
   const [first, second] = takes;
-  const result = { status: first.verdict, findings: first.findings, unsure: takes.flatMap((t) => t.unsure) };
+  // The findings decide: a verdict of "ok" next to a list of problems is still problems.
+  const status = first.verdict === 'could_not_check' ? 'could_not_check'
+    : first.findings.length ? 'problems' : first.verdict === 'ok' ? 'ok' : 'could_not_check';
+  const result = { status, findings: first.findings, unsure: takes.flatMap((t) => t.unsure) };
   if (second) {
     result.findings = first.findings.map((f) => ({ ...f, confirmed: second.findings.some((g) => sameFinding(f, g)) }));
     result.second_take_only = second.findings.filter((g) => !first.findings.some((f) => sameFinding(f, g)));
   }
-  if (opts.control) result.control = { caught: takes.every((t) => t.control.caught), takes: takes.map((t) => t.control) };
+  if (opts.control) {
+    result.control = {
+      caught: takes.every((t) => t.control.caught),
+      false_alarms: takes.reduce((n, t) => n + t.control.false_alarms.length, 0),
+      takes: takes.map((t) => t.control),
+    };
+  }
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   if (result.control && !result.control.caught) {
     process.stderr.write('Gemini missed the planted mistake in the control recording, so this result is not reliable. Ask again.\n');
@@ -167,5 +186,5 @@ async function main() {
 
 main().then((code) => { process.exitCode = code; }, (e) => {
   process.stderr.write(`${e instanceof Stop ? e.message : (e && e.stack) || e}\n`);
-  process.exitCode = e instanceof Stop ? e.code : 1;
+  process.exitCode = e instanceof Stop && Number.isInteger(e.code) && e.code > 0 ? e.code : 1;
 });

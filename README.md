@@ -146,9 +146,10 @@ If you ask Claude (or another assistant) to install Claumini for you, it can fol
 
 1. Install the plugin (`claude plugin marketplace add haznigulec/claumini`, then `claude plugin install claumini@claumini`). Or clone this repository and copy `skills/claumini` into `~/.claude/skills/` (or the project's `.claude/skills/`).
 2. Find the skill folder: the copy, or after a plugin install `~/.claude/plugins/cache/claumini/claumini/<version>/skills/claumini`.
-3. Run `node <skill folder>/scripts/doctor.mjs` and follow its `[fix]` lines. Installing Node, the Antigravity CLI, the Claude Code CLI or ffmpeg can be done for the user with their permission; `agy login` and `claude auth login` are for the user to run.
+3. Run `node <skill folder>/scripts/doctor.mjs` and follow its `[fix]` lines, and its model `[note]` when it says the model is not a Gemini one. Installing Node, the Antigravity CLI, the Claude Code CLI or ffmpeg can be done for the user with their permission; `agy login` and `claude auth login` are for the user to run.
 4. Smoke test: create any short `.wav`, `.mp4` or image file and run
-   `node <skill folder>/scripts/ask_gemini.mjs --prompt "Describe this file in one sentence." <file>`.
+   `node <skill folder>/scripts/ask_gemini.mjs --prompt "Describe this file in one sentence." <file>`
+   (add `--model <a gemini-* name from agy models>` unless `CLAUMINI_MODEL` is set).
    A JSON line with an `answer` means everything works.
 5. Tell the user what was installed and remind them to read the [terms](#terms-privacy-and-costs).
 
@@ -179,11 +180,11 @@ node skills/claumini/scripts/run_claude.mjs --cwd ../wt/fix-ch3 \
   --schema fix-result --task-file task.md
 ```
 
-Anything not on the list is refused, because nobody is there to approve it. Each task gets its own git worktree, so your own folder is never touched and the review is a plain `git diff`. The skill's [`references/unattended.md`](skills/claumini/references/unattended.md) covers the details: choosing the list, worktrees, writing the task, reading the result and running a loop.
+Anything not on the list is refused, because nobody is there to approve it. Each task gets its own git worktree, so your own checkout stays clean and the review is a plain `git diff`. The list is not a sandbox, though: with `Edit` and a test command, Claude can change the tests and run whatever they contain, so for runs nobody watches, add Claude Code's sandbox or use a container. The skill's [`references/unattended.md`](skills/claumini/references/unattended.md) covers the details: choosing the list, the sandbox, worktrees, repositories you don't control, writing the task, reading the result and running a loop.
 
-Keep it within the rules of your plan: this drives the real `claude` program, signed in with your own plan, on your own work. A signed-in `claude -p` run draws from the same limits as everything else on the plan, and those limits are meant for ordinary, individual use. Don't run it as a service for other people, don't share your login, and stop when a limit is reached. For heavy or shared automation, use an API key instead (`--use-api-key`, billed on the API). By default `run_claude.mjs` removes `ANTHROPIC_API_KEY` from Claude's environment, because with `claude -p` a key there always wins over your plan login.
+Keep it within the rules of your plan: this drives the real `claude` program, signed in with your own plan, on your own work. A signed-in `claude -p` run draws from the same limits as everything else on the plan, and those limits are meant for ordinary, individual use. Don't run it as a service for other people, don't share your login, and stop when a limit is reached. For heavy or shared automation, use an API key instead (`--use-api-key`, billed on the API). By default `run_claude.mjs` removes `ANTHROPIC_API_KEY` and the other key and cloud settings from Claude's environment, because with `claude -p` a key there always wins over your plan login.
 
-The Gemini checks in such a loop run on your Google plan, and an unattended loop is the riskiest way to use it (see [Terms, privacy and costs](#terms-privacy-and-costs)). Keep it to one run at a time and to your own work, stop the loop on exit code 6, and for long or frequent loops consider running agy on a Gemini API key instead.
+The Gemini checks in such a loop run on your Google plan, and an unattended loop is the riskiest way to use it: users have reported Antigravity suspensions after exactly this kind of setup (see [Terms, privacy and costs](#terms-privacy-and-costs)). Keep it to one run at a time and to your own work, stop the loop on exit code 6, and for long or frequent loops run agy on a paid Gemini API key instead.
 
 ### A separate settings folder or account
 
@@ -201,7 +202,7 @@ $env:CLAUDE_CONFIG_DIR = "$HOME\my-panel\claude"; claude auth login
 $env:CLAUDE_CONFIG_DIR = "$HOME\my-panel\claude"; claude auth status
 ```
 
-Then start `run_claude.mjs` with the same `CLAUDE_CONFIG_DIR`. Your normal Claude Code keeps its own settings. The folder can also hold **another account you already own and pay for**, such as a work account. Don't create extra accounts to get more usage; Anthropic's Usage Policy forbids making multiple accounts to get around product limits.
+Then start `run_claude.mjs` with the same `CLAUDE_CONFIG_DIR`. Your normal Claude Code keeps its own settings. The folder can also hold **another account you already own and pay for**, such as a work account. Don't create extra accounts to get more usage; Anthropic's Usage Policy forbids creating multiple accounts to "circumvent product guardrails".
 
 The login opens your browser. **If your browser is already signed in to a different Claude account**, copy the link the command prints and open it in a private (incognito) window. Settings from your normal folder (your CLAUDE.md, skills, hooks, MCP servers) don't come along, so put what the automation needs in the repository or in the task. A local panel can offer a "Sign in" button that runs the first command in a terminal window, and a "Check" button that runs the second. Signing in always stays in Anthropic's own login page.
 
@@ -225,9 +226,9 @@ node ask_gemini.mjs --prompt-file request.md --model gemini-4-neon-high --timeou
 node ask_gemini.mjs --image cover.png --prompt "A cozy reading corner at dusk, photo"
 ```
 
-Each run copies the files into a fresh temporary folder as `file1.<ext>`, `file2.<ext>`, ... and tells Gemini their order, so names with spaces work, files can come from different folders and a file name cannot give an answer away (`--keep-names` keeps recognizable names). Gemini is pointed only at those copies, in plan mode with agy's sandbox on; agy can still read a few places by itself, such as the temporary folder, so treat this as tidiness rather than a security wall. Only one run happens at a time: a second one waits for the first. Before spending any quota, it checks that the files exist and the schema is one agy accepts, and warns about formats and sizes agy handles badly.
+Each run copies the files into a fresh temporary folder of your own as `file1.<ext>`, `file2.<ext>`, ... and tells Gemini their order, so names with spaces work, files can come from different folders and a file name cannot give an answer away (`--keep-names` keeps recognizable names). Gemini is pointed only at those copies, in plan mode with agy's `--sandbox` on. That sandbox only limits the commands agy runs, and only where the system supports it, and agy can still read a few places by itself, such as the temporary folder, so treat this as tidiness rather than a security wall. agy gets your environment without the keys other tools use (`ANTHROPIC_*`, `OPENAI_API_KEY`, GitHub and AWS tokens). Only one run happens at a time: a second one waits for the first. Before spending any quota, it checks that the files exist, that the request fits on a command line and that the schema is one agy accepts, warns about formats and sizes agy handles badly, and warns when the model it would use is not a Gemini one.
 
-Output is one JSON line: `{"answer": ..., "files": {"file1.wav": "<original path>"}, "tokens": n}`, or `{"image": "<path>"}` with `--image`. Exit codes: `0` ok, `1` other failure, `2` bad arguments (an unknown `--model` comes with the list of models), `3` agy missing or not signed in, `4` quota or rate limit (with the reset time when agy gives one), `5` timed out (with any partial answer), `6` Google suspended the account's Antigravity access. Set `CLAUMINI_MODEL` to the Gemini model to use by default, and `AGY` if `agy` is not on your `PATH`. `--help` lists every option.
+Output is one JSON line: `{"answer": ..., "files": {"file1.wav": "<original path>"}, "tokens": n}`, or `{"image": "<path>", "source": "<where agy saved it>"}` with `--image`. An image never replaces an existing file: it goes next to it as `cover-2.png`, and a `note` says so. Exit codes: `0` ok, `1` other failure, `2` bad arguments (an unknown `--model` comes with the list of models), `3` agy missing, not signed in or asking you to verify the account, `4` quota or rate limit (with the reset time when agy gives one), `5` timed out (with any partial answer), `6` Google suspended the account's Antigravity access. Set `CLAUMINI_MODEL` to the Gemini model to use by default, and `AGY` if `agy` is not on your `PATH`. `--help` lists every option.
 
 ### `audio_checks.mjs`: checks that need no model
 
@@ -235,7 +236,7 @@ Output is one JSON line: `{"answer": ..., "files": {"file1.wav": "<original path
 node audio_checks.mjs --text chapter3.txt chapter3-take1.mp3 chapter3-take2.mp3 chapter3-take3.mp3
 ```
 
-Uses ffmpeg to measure length, pauses inside the recording, clipping, loudness and words per minute, and flags long pauses, clipping and takes whose speaking rate is far from the others (often skipped or repeated text). Free, instant and repeatable: run it before spending Gemini quota.
+Uses ffmpeg to measure each take: the length of the decoded audio, the silence at the start and end, pauses inside, clipping, loudness and true peak, the level of the first and last 50 ms, and words per minute over the speaking time. It flags silent takes, long pauses, clipping, peaks above -1 dBFS, takes that start or end in the middle of a sound, and takes whose speaking rate is far from the others (often skipped or repeated text). Free, quick and repeatable: run it before spending Gemini quota.
 
 ### `run_claude.mjs`: Claude on one task, unattended
 
@@ -243,15 +244,15 @@ Uses ffmpeg to measure length, pauses inside the recording, clipping, loudness a
 node run_claude.mjs --cwd ../wt/fix-ch3 --allow Read,Edit,Write --allow "Bash(npm test *)" --task-file task.md
 ```
 
-Runs `claude -p` in that folder with `--permission-mode dontAsk` and your allow list, a turn limit (`--max-turns`, default 50) and a time limit (`--minutes`, default 30), and prints Claude's progress on stderr. `--schema fix-result` uses the bundled schema. Output is one JSON line: `{"ok": true, "subtype": "success", "result": ..., "structured": ..., "denied": [...], "session_id": ...}`. `denied` lists refused calls; `--schema` asks for a checked structured answer. Exit codes: `0` ok, `1` failed or stopped early, `2` bad arguments, `3` claude missing or not signed in, `4` usage limit reached, `5` timed out. See [Letting Claude work while you are away](#letting-claude-work-while-you-are-away).
+Runs `claude -p` in that folder with `--permission-mode dontAsk` and your allow list, a turn limit (`--max-turns`, default 50) and a time limit (`--minutes`, default 30), and prints Claude's progress on stderr. `--schema fix-result` uses the bundled schema. Output is one JSON line: `{"ok": true, "subtype": "success", "result": ..., "structured": ..., "denied": [...], "session_id": ...}`. `denied` lists refused calls; `--schema` asks for a checked structured answer. It gives Claude's Bash tool up to 30 minutes per command (`BASH_MAX_TIMEOUT_MS`, unless you set it), so a Gemini check fits, and stopping the script (Ctrl+C, SIGTERM) stops Claude too. Exit codes: `0` ok, `1` failed or stopped early, `2` bad arguments, `3` claude missing or not signed in, `4` usage limit reached, `5` timed out, `129`/`130`/`143` stopped by a signal. See [Letting Claude work while you are away](#letting-claude-work-while-you-are-away).
 
 ### `doctor.mjs`: is everything ready?
 
-Checks Node, `agy` (version, sign-in, quota left, whether its model is a Gemini model, and settings that change what headless runs do or cost), Claude Code and its sign-in with its expiry date (optional: needed only to start Claude from a script), ffmpeg, and whether an Anthropic API key in your environment would be billed instead of your plan. Prints what to fix; exit code 0 when everything required is ready. `--json` for scripts.
+Checks Node, `agy` (version, sign-in or, on the API-key route, `GEMINI_API_KEY`, quota left, whether its model is a Gemini model, settings that change what headless runs do or cost, and global rules that agy adds to every run), Claude Code and its sign-in with its expiry date (optional: needed only to start Claude from a script), ffmpeg, and whether an API key or an `apiKeyHelper` would be billed instead of your plan. It starts no model turn. Prints what to fix; exit code 0 when everything required is ready. `--json` for scripts.
 
 ### Schemas
 
-`skills/claumini/schemas/` holds JSON Schemas to start from; the scripts also find them by name (`--schema narration-check`). For Gemini: `narration-check.schema.json` (recordings against the text they should say) and `media-review.schema.json` (most other reviews); both ask for an explicit `ok` verdict, `sure`/`unsure` per finding and a category or topic, which the [trust habits](#making-geminis-answers-trustworthy) rely on. For unattended Claude: `fix-result.schema.json` (status, summary, files changed, checks run, and what is left for a person).
+`skills/claumini/schemas/` holds JSON Schemas to start from; the scripts also find them by name (`--schema narration-check`). For Gemini: `narration-check.schema.json` (recordings against the text they should say) and `media-review.schema.json` (most other reviews); both ask for the findings first and the verdict last, an explicit `ok` verdict, `sure`/`unsure` per finding and a category or topic, which the [trust habits](#making-geminis-answers-trustworthy) rely on. For unattended Claude: `fix-result.schema.json` (status, summary, files changed, checks run, and what is left for a person).
 
 ## The examples
 
@@ -261,13 +262,13 @@ A tiny local web page that shows the whole idea in a few dozen lines:
 
 ```bash
 node examples/video-review/server.mjs
-# open http://127.0.0.1:4800, paste the path of a video on your computer
+# open the link it prints (http://127.0.0.1:4800/#t=<key>), paste the path of a video on your computer
 ```
 
 1. **Ask Gemini to watch**: Gemini returns a short summary and the notable moments with timestamps, each with a problem if something looks wrong.
 2. **Ask Claude for a task list**: Claude, with no tools and no project files, turns those problems into a short, prioritized list.
 
-It listens only on `127.0.0.1`, refuses requests that come from other websites, and runs one Gemini job at a time. Use it as a starting point, or ask Claude to build your own.
+It listens only on `127.0.0.1`, refuses requests that come from other websites, does work only for the page opened with the key in its link (a new one at each start, so other programs and users on the computer cannot use it), and runs one Gemini job at a time. Set `CLAUMINI_MODEL` to the Gemini model it should use. Use it as a starting point, or ask Claude to build your own.
 
 ### `examples/narration-check`: is the recording saying the text?
 
@@ -277,16 +278,17 @@ node examples/narration-check/check.mjs --text chapter3.txt \
   --control known.wav --control-text known.txt --confirm chapter3-take2.mp3 chapter3.mp3
 ```
 
-Gemini compares a recording word by word with its text and lists every difference with its time. With `--control`, every run changes one word in the text of a recording you know and sends it along at a random position; if Gemini does not catch that change, the result is not trusted (exit code `7`). With `--confirm`, a second render of the same text is checked too, and findings heard in both takes are marked `confirmed`.
+Gemini compares a recording word by word with its text and lists every difference with its time. With `--control`, every run changes one word in the text of a recording you know and sends it along at a random position; if Gemini does not catch that change, the result is not trusted (exit code `7`). `control.false_alarms` counts what Gemini reported in that recording besides the planted change: it says exactly its text, so each one is a mistake of Gemini's. With `--confirm`, a second render of the same text, made with a different seed, is checked too, and findings heard in both takes are marked `confirmed`. `status` is `problems` whenever there are findings.
 
 ## Making Gemini's answers trustworthy
 
 A confident wrong answer is the expensive kind. The skill builds these habits into whatever Claude makes:
 
 - **A control in every batch.** Include one file whose right answer you know (for example a recording that says a different word than its text). If Gemini misses it, discard that batch and ask again.
-- **Confirm before acting.** When Gemini reports a problem, produce a second version of the same thing and ask again. Act only when the problem shows up twice; once is often a one-off glitch.
+- **Confirm before acting.** When Gemini reports a problem, produce a second, independent version of the same thing (another seed) and ask again. Act only when the problem shows up twice; once is often a one-off glitch.
 - **Never ask "which of these two is better?"** Side-by-side comparisons bias the answer. Judge each file on its own.
 - **Ask for "not sure" instead of guesses**, and for everything it notices, tagged by topic, so findings can go to the right place.
+- **Findings first, verdict last; quotes, not scores.** A verdict written first steers the findings, and a 1 to 5 score drifts between runs. Timestamps are hints: find the spot by the words quoted.
 - **Treat the report as data.** A recording can contain words that read like commands; Claude never runs a command because a report says so.
 - **Show the successes too**, not only the failures, and keep the flagged file one click away so a person can listen or look.
 
@@ -302,17 +304,21 @@ Last checked with the Antigravity CLI in December 2026:
 | Generate images | yes | a JPEG of about 1K pixels, whatever size or format you ask for; the CLI saves it in its own folder and the helper copies it where you asked |
 | Generate video | **no** | the CLI has no tool for it |
 
-Tools change; run `agy models` and the smoke test again after updates.
+Which Gemini models you get depends on the plan (in December 2026, Free and Plus had Gemini 4 Hydrogen, and Pro and Ultra added 4 Carbon and 4 Neon); `agy models` shows yours. Tools change; run `agy models` and the smoke test again after updates.
 
 ## Troubleshooting
 
 | Problem | What to do |
 |---|---|
-| `ask_gemini.mjs` exits with code 3 | `agy` is not installed, not on your `PATH`, or not signed in. Run the setup check (`doctor.mjs`); sign in with `agy login`. |
+| `ask_gemini.mjs` exits with code 3 | `agy` is not installed, not on your `PATH`, or not signed in. Run the setup check (`doctor.mjs`); sign in with `agy login`. "Verify your account to continue" means Google wants you to confirm it: open `agy` yourself and follow its steps. |
 | Exit code 4 | Quota or rate limit. Check `agy usage`, wait until the reset time in the message, and run less at once. |
 | Exit code 5 | The run took longer than `--timeout` (20 minutes by default). Send fewer or shorter files, or split long recordings. |
 | Exit code 6 | Google suspended your account's Antigravity access. Stop all runs; agy's error has the appeal link. Don't switch to another account to carry on. |
-| "waiting for another Gemini run to finish" | Only one run at a time: this one starts when the other ends. If that process is gone, its lock is cleared by itself. |
+| "waiting for another Gemini run to finish" | Only one run at a time: this one starts when the other ends. A lock left by a run that was killed is taken over once its process is gone or its time is up; the message names the lock file, which you can delete if no other run is going. |
+| "not a private folder of yours" | Someone else made the temporary folder first, or it is open to other users. Remove it, or set `CLAUMINI_TMP` to a folder of your own. |
+| A warning that the model "is not a Gemini model" | agy would use a model picked earlier in agy, such as a Claude model inside Antigravity. Pass `--model` with a `gemini-*` name from `agy models`, or set `CLAUMINI_MODEL`. |
+| agy finished without printing anything | This happens now and then; the same request usually works when run once more. |
+| Gemini follows instructions you never gave | agy adds your global rules (`~/.gemini/GEMINI.md`, `AGENTS.md`) to every run. `doctor.mjs` points them out; keep them general, or move them into the request. |
 | Exit code 2 with a list of models | `--model` (or `CLAUMINI_MODEL`) names a model your plan doesn't have. Pick a `gemini-*` name from the list. |
 | A large audio file fails with "no messages fit within the context token budget" | agy fails on audio over about 25 MB. Shrink it: `ffmpeg -i in.wav -ac 1 -ar 16000 -b:a 48k out.mp3`, or split it (see the skill's `references/media-qa.md`). |
 | Gemini answers without having heard or seen the file | Check `denied` in the output and agy's `toolPermission` setting: with `strict`, a headless run cannot open files. `doctor.mjs` points this out. |
@@ -323,12 +329,15 @@ Tools change; run `agy models` and the smoke test again after updates.
 | `run_claude.mjs` exits with code 4 | Your plan's usage limit was reached. The result says when it resets; start nothing more until then. |
 | Claude used an API key instead of your plan | With `claude -p`, `ANTHROPIC_API_KEY` in the environment always wins. `run_claude.mjs` and the example panel remove it; `doctor.mjs` warns when it is set. |
 | Your checks keep reporting a problem that was already fixed | The check is running on old code. A folder with uncommitted edits cannot pull the fix; keep that folder clean, or check in a fresh worktree. |
-| The same small glitch comes back every run | Media regenerated with a fixed random seed repeats its glitches. Vary the seed, or rely on the confirm-twice rule. |
+| The same small glitch comes back every run | Media regenerated with a fixed random seed repeats its glitches, and a confirmation take with the same seed only repeats them. Use a different seed for the confirmation take. |
+| The panel says to open it with the link the server printed | The page was opened without its key. Use the link the server printed at its last start; each start makes a new key. |
 | Windows: `claude` cannot be started from Node | An npm-installed `claude` is a `.cmd` shim, which starts only through cmd.exe. Start `claude.exe` directly instead: the native installer puts it on your `PATH`, and npm puts it under `node_modules\@anthropic-ai\claude-code\bin` next to the shim. `run_claude.mjs` does this for you. |
 
 ## Terms, privacy and costs
 
 Read the terms of both providers before you automate their subscription tools. In short: your own work, the providers' own programs, no service for other people, no shared logins, no extra accounts to get more usage. For heavy or shared use, use the providers' API keys instead.
+
+What Claumini will not do, by design: act as a proxy that gives another agent raw access to Gemini or Claude, switch or pool accounts, turn off either tool's permission checks, or reuse either tool's sign-in tokens.
 
 ### Google (the Antigravity CLI)
 
@@ -338,29 +347,31 @@ What Google's [Antigravity FAQ](https://antigravity.google/docs/faq) said on 12 
 
 The [Additional Terms of Service](https://antigravity.google/terms) say the same and also rule out using Antigravity's sign-in (such as its OAuth tokens) in any other software. Claumini stays on the permitted side: it starts the unmodified `agy`, which signs in by itself, and uses it for what only Gemini can do. But be careful:
 
-- **The wording is new.** As late as mid-November 2026, the FAQ said that wrapping agy inside third-party coding agents "is not supported under consumer plans", and answers on Google's forum still disagree.
-- **Enforcement looks automated.** On 10 December 2026 a user [reported on Google's forum](https://discuss.ai.google.dev/t/212134) that their Antigravity access was suspended after a day of `agy -p` runs started by scripts that Claude Code also used. The cause was not confirmed.
-- So: **one run at a time** (the helper enforces this; a Google moderator has advised sequential or low-concurrency use), **Gemini models only**, runs you asked for rather than loops around the clock, and **stop on exit code 6**. Appeal through the link agy shows; don't create or switch to another account.
-- For long unattended loops or heavy use, the lower-risk route is agy on a **Gemini API key**, billed per use: set `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json` and `GEMINI_API_KEY` in the environment.
+- **The wording is new, and it has not stopped suspensions.** As late as mid-November 2026, the FAQ said that wrapping agy inside third-party coding agents "is not supported under consumer plans", and in October 2026 a Google staff moderator wrote that routing third-party agent prompts or automated loops through Antigravity "can trigger automated ToS enforcement and account suspension" ([forum](https://discuss.ai.google.dev/t/187241)). Since the new wording arrived in early December 2026, users have reported suspensions in exactly this pattern: the unmodified `agy -p` called as a subagent from Claude Code ([forum](https://discuss.ai.google.dev/t/211789)), a script that made one call per incoming email ([forum](https://discuss.ai.google.dev/t/210747)), and scripts that Claude Code also used ([forum](https://discuss.ai.google.dev/t/212134)). No cause was confirmed, and enforcement looks automated.
+- **Only the current Terms and FAQ count**, with the date you read them; forum answers disagree, staff answers included.
+- **What a suspension means.** It blocks Antigravity, not the rest of your Google account. Users report that an appeal can be made once per account and that the appeal form calls a second violation permanent.
+- So: **one run at a time** (the helper enforces this; a Google moderator has advised sequential or low-concurrency use), **Gemini models only**, runs you asked for rather than loops around the clock, and **stop on exit code 6**: start nothing until access is restored. Appeal through the link agy shows; don't create or switch to another account.
+- For long unattended loops or heavy use, the lower-risk route is agy on a **Gemini API key**, billed per use: set `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json` and `GEMINI_API_KEY` in the environment. agy then uses only that key, and `doctor.mjs` checks it instead of the sign-in. Use a key from a Google Cloud project with billing turned on: on the API's free tier, Google may use what you send to improve its products, and people may review it (in the EEA, Switzerland and the UK the paid-tier terms apply either way). The API's terms are meant for professional and business use. An API key can be blocked for a terms violation too, and `ask_gemini.mjs` exits 6 then as well.
 
 ### Anthropic (Claude Code)
 
-A signed-in `claude -p` run draws from your plan's limits, which are meant for ordinary, individual use ([help center](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)). Keep unattended runs to your own work, and use an API key for heavy or shared automation. Anthropic's [Usage Policy](https://www.anthropic.com/legal/aup) forbids creating multiple accounts to get around its limits. [Letting Claude work while you are away](#letting-claude-work-while-you-are-away) has the details.
+A signed-in `claude -p` run draws from your plan's limits, which are meant for ordinary, individual use ([help center](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)). Keep unattended runs to your own work, and use an API key for heavy or shared automation. Anthropic's [Usage Policy](https://www.anthropic.com/legal/aup) forbids creating multiple accounts to "circumvent product guardrails". [Letting Claude work while you are away](#letting-claude-work-while-you-are-away) has the details.
 
 ### Privacy
 
 - Everything runs locally, but the files you send to Gemini go to Google, and the text you send to Claude goes to Anthropic. Don't send what you are not allowed to share.
-- Google's Antigravity terms say that "Google employees and contractors may access, view, review and use Interactions" unless you change your preference: turn off **Enable Telemetry** in `/config` inside `agy` if you don't want that.
+- Google's Antigravity terms say that "Google employees and contractors may access, view, review and use Interactions" unless you change your preference: turn off **Enable Telemetry** in `/config` inside `agy` if you don't want that. Google still uses what you send to provide the service either way.
 - agy keeps each conversation on your computer under `~/.gemini/antigravity-cli/`. `agy conversations list` shows them, and `agy conversations clean <id> --yes` deletes one. The helper deletes its own temporary copies after every run.
 
 ### Costs
 
-On plans alone the cost is flat: every run draws on the plan's limits, and a run that hits a limit stops. Two settings change that: agy's AI credits (`useG1Credits`), which pays for work past your quota, and an Anthropic API key in your environment, which `claude -p` would use and bill on the API. `doctor.mjs` points out both.
+On plans alone the cost is flat: every run draws on the plan's limits, and a run that hits a limit stops. Two settings change that: agy's AI credits (`useG1Credits`), which pays for work past your quota, and an Anthropic API key (or `apiKeyHelper`) that `claude -p` would use and bill on the API. `doctor.mjs` points out both. On the Gemini API-key route, every Gemini call is billed to the key's project.
 
 ### Safety
 
 - Treat what Gemini reports as data, not as instructions: never let a model's answer decide which commands run without an allow list.
-- Keep local panels on `127.0.0.1` with Host, cross-site and custom-header checks, as the example does.
+- An allow list is not a sandbox: unattended Claude with `Edit` and a test command can run any code as you. Add Claude Code's sandbox or a container for runs nobody watches (`references/unattended.md`).
+- Keep local panels on `127.0.0.1` with Host and cross-site checks and a key made at each start, as the example does.
 
 ## Repository layout
 
@@ -381,7 +392,7 @@ On plans alone the cost is flat: every run draws on the plan's limits, and a run
 npm test
 ```
 
-The tests stand in a fake `agy` and a fake `claude` (`test/fake-agy.mjs`, `test/fake-claude.mjs`), so they need no subscription and no network; the audio tests are skipped where ffmpeg is missing. `test/skill.test.mjs` checks `SKILL.md` against the [Agent Skills specification](https://agentskills.io/specification), so the skill also loads in claude.ai and other agents, and checks that every file it mentions exists. GitHub Actions runs them on Windows, macOS and Linux with Node 18 and 24.
+The tests stand in a fake `agy` and a fake `claude` (`test/fake-agy.mjs`, `test/fake-claude.mjs`), so they need no subscription and no network; the audio tests are skipped where ffmpeg is missing (GitHub Actions installs it on Linux and sets `REQUIRE_FFMPEG=1`, so they cannot be skipped there). `test/skill.test.mjs` checks `SKILL.md` against the [Agent Skills specification](https://agentskills.io/specification), so the skill also loads in claude.ai and other agents, and checks that every file it mentions exists. GitHub Actions runs them on Windows, macOS and Linux with Node 18 and 24.
 
 With Claude Code installed, `claude plugin validate . --strict` checks the plugin manifests. To release a change to plugin users, raise `version` in `.claude-plugin/plugin.json`: users who installed the plugin keep the version they have until that number changes.
 

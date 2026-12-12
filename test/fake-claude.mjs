@@ -1,15 +1,20 @@
 #!/usr/bin/env node
-// Stands in for `claude -p` in the tests. Records its arguments, working folder, standard input and whether API-key
+// Stands in for `claude -p` in the tests. Records its arguments, working folder, standard input and which billing
 // variables reached it in FAKE_CLAUDE_LOG, then answers in the --output-format it was given (text, json, stream-json).
 // FAKE_CLAUDE_MODE picks what happens: ok (default), denied, max-turns, no-structured, not-signed-in, limit, no-result,
-// hang (stops politely on SIGINT), hang-hard (ignores SIGINT). FAKE_CLAUDE_ANSWER sets structured_output (JSON).
-// `--version` and `auth status` answer as doctor.mjs expects (FAKE_CLAUDE_EXPIRES sets loginExpiresAt).
+// hang (stops politely on SIGINT, and on SIGTERM ends at once with 143 as Claude Code does), hang-hard (ignores
+// SIGINT). FAKE_CLAUDE_ANSWER sets structured_output (JSON); FAKE_CLAUDE_PIDFILE receives its process id.
+// `--version` and `auth status` answer as doctor.mjs expects (FAKE_CLAUDE_EXPIRES sets loginExpiresAt; an API key in
+// the environment, or FAKE_CLAUDE_HELPER=1 for an apiKeyHelper in its settings, makes it report api_key).
 import { realpathSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
 const mode = process.env.FAKE_CLAUDE_MODE || 'ok';
 const format = args.includes('--output-format') ? args[args.indexOf('--output-format') + 1] : 'text';
 const TASKS = '1. Fix the cut-off intro (00:12)';
+const BILLED = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
+  'ANTHROPIC_ORGANIZATION_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
+if (process.env.FAKE_CLAUDE_PIDFILE) writeFileSync(process.env.FAKE_CLAUDE_PIDFILE, String(process.pid));
 
 // The commands doctor.mjs uses.
 if (args[0] === '--version') {
@@ -17,10 +22,12 @@ if (args[0] === '--version') {
   process.exit(0);
 }
 if (args[0] === 'auth' && args[1] === 'status') {
-  const signedIn = mode !== 'not-signed-in';
+  const key = process.env.ANTHROPIC_API_KEY ? 'ANTHROPIC_API_KEY' : process.env.FAKE_CLAUDE_HELPER ? 'apiKeyHelper' : null;
   const expires = process.env.FAKE_CLAUDE_EXPIRES || '2099-01-01T00:00:00.000Z';
-  console.log(JSON.stringify(signedIn ? { loggedIn: true, authMethod: 'claude.ai', loginExpiresAt: expires } : { loggedIn: false, authMethod: 'none' }));
-  process.exit(signedIn ? 0 : 1);
+  const info = key ? { loggedIn: true, authMethod: 'api_key', apiKeySource: key, loginExpiresAt: null }
+    : mode !== 'not-signed-in' ? { loggedIn: true, authMethod: 'claude.ai', loginExpiresAt: expires } : { loggedIn: false, authMethod: 'none' };
+  console.log(JSON.stringify(info));
+  process.exit(info.loggedIn ? 0 : 1);
 }
 
 const line = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
@@ -43,6 +50,12 @@ function finish(res, code = 0) {
   setTimeout(() => process.exit(code), 60);
 }
 
+// A real claude can be told to stop at any moment, even before it has read its task.
+if (mode === 'hang') {
+  process.on('SIGINT', () => finish(result({ subtype: 'error_during_execution', is_error: true, result: undefined }), 130));
+  process.on('SIGTERM', () => process.exit(143));
+}
+
 let input = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (d) => { input += d; });
@@ -51,6 +64,7 @@ process.stdin.on('end', () => {
     writeFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({
       args, cwd: realpathSync.native(process.cwd()), input,
       apiKey: 'ANTHROPIC_API_KEY' in process.env, authToken: 'ANTHROPIC_AUTH_TOKEN' in process.env,
+      billed: BILLED.filter((name) => name in process.env), bashMaxTimeout: process.env.BASH_MAX_TIMEOUT_MS ?? null,
     }));
   }
   if (format === 'stream-json' && !args.includes('--verbose')) {
@@ -89,7 +103,6 @@ process.stdin.on('end', () => {
       process.stderr.write('boom\n');
       return setTimeout(() => process.exit(1), 20);
     case 'hang':
-      process.on('SIGINT', () => finish(result({ subtype: 'error_during_execution', is_error: true, result: undefined }), 130));
       return setInterval(() => {}, 1000);
     case 'hang-hard':
       process.on('SIGINT', () => {});

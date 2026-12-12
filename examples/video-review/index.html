@@ -25,7 +25,11 @@
 <script>
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const api = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-panel': '1' }, body: JSON.stringify(body) })
+// The key comes from the link the server printed (#t=...). The part after # never leaves the browser by itself, and
+// the server never puts the key in what it sends, so only someone who has the link can use the panel.
+const key = (location.hash.match(/[#&]t=([\w-]+)/) || [])[1] || '';
+if (!key) $('#report').innerHTML = '<p class="problem">Open this page with the link the server printed when it started: it ends with #t=…</p>';
+const api = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-panel': key }, body: JSON.stringify(body) })
   .then(async (r) => { const j = await r.json(); if (!r.ok) throw new Error(j.error); return j; });
 let report = null;
 $('#watch').onclick = async (e) => {

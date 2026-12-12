@@ -14,16 +14,19 @@
 //   --minutes <n>        wall-clock limit (default 30): Claude is then asked to stop, and stopped for good soon after
 //   --max-turns <n>      limit on agentic turns (default 50)
 //   --model <id>         a model for this run
-//   --use-api-key        keep ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN. By default they are removed, because with
-//                        -p a key in the environment always wins over the plan login and is billed on the API.
+//   --use-api-key        keep API keys and cloud settings: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_PROFILE,
+//                        ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, CLAUDE_CODE_USE_BEDROCK, _VERTEX and
+//                        _FOUNDRY. By default they are removed: with -p they win over the plan login, and use is billed.
 //   --quiet              do not print progress on stderr
 //   -h, --help           print this help
 //   -- <args>            anything after -- goes to claude as it is (for example --settings '{"disableAllHooks":true}')
 //
 // Claude runs with -p, --permission-mode dontAsk, --output-format stream-json --verbose, and a short note that nobody is
-// watching. Its progress (text and tool calls) is printed on stderr as it arrives. Set CLAUDE_CONFIG_DIR to the
-// automation's own settings folder if it signs in to a separate account (references/unattended.md), and CLAUDE to the
-// program if `claude` is not on PATH (a .js/.mjs path is run with Node; the tests use this for a fake claude).
+// watching. Its progress (text and tool calls) is printed on stderr as it arrives. Unless BASH_MAX_TIMEOUT_MS is set,
+// it is set to 30 minutes, so that Claude can give a long command (such as ask_gemini.mjs) the time it needs. Set
+// CLAUDE_CONFIG_DIR to the automation's own settings folder if it signs in to a separate account
+// (references/unattended.md), and CLAUDE to the program if `claude` is not on PATH (a .js/.mjs path is run with Node;
+// the tests use this for a fake claude). Stopping this script (Ctrl+C, SIGTERM) stops Claude and what it started.
 //
 // Prints one JSON line on stdout whenever Claude produced a result, whatever the exit code:
 //   {"ok": true, "subtype": "success", "result": "<final text>", "structured": {...} | null, "turns": 12,
@@ -32,7 +35,7 @@
 // limit is close or reached. "session_id" lets a person look at the run later with `claude --resume <id>`, started from
 // the same folder with the same CLAUDE_CONFIG_DIR.
 // Exit codes: 0 ok, 1 failed or stopped early (for example at --max-turns), 2 bad arguments, 3 claude missing or not
-// signed in, 4 usage limit reached, 5 timed out.
+// signed in, 4 usage limit reached, 5 timed out, 129, 130 or 143 when this script was stopped by a signal.
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -48,6 +51,10 @@ const NOTE = 'You are running unattended: nobody will answer questions or approv
   + 'Run each shell command plainly, one per call: no VAR=value prefixes, no $(...), no chains with && or ;. '
   + 'When you are done or blocked, end with a short summary: what you changed, how you checked it, and what is left.';
 const SIGN_IN = /not logged in|please run \/login|failed to authenticate|invalid api key|oauth token (?:expired|revoked)/i;
+// With -p, each of these wins over the plan login, and what Claude does is billed on the API or a cloud account.
+const PAID_ENV = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
+  'ANTHROPIC_ORGANIZATION_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
+const SIGNALS = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 const LIMIT = /usage limit|hit your (?:usage )?limit|5-hour limit|weekly limit|credit balance (?:is )?too low/i;
 
 // --help prints the comment at the top of this file, so the help and the file's own notes never disagree.
@@ -62,13 +69,14 @@ function helpText() {
 
 // A schema path that does not exist from here is also looked up, by its file name, in the schemas folder next to this
 // script. So `--schema fix-result` and the skill's own `schemas/...` paths work from any folder.
+const isFile = (p) => { try { return statSync(p).isFile(); } catch { return false; } };
 function findSchema(value) {
-  if (existsSync(value)) return value;
+  if (isFile(value)) return value;
   const bundled = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'schemas');
   const name = path.basename(value);
   for (const candidate of [name, `${name}.schema.json`, `${name}.json`]) {
     const file = path.join(bundled, candidate);
-    if (existsSync(file) && statSync(file).isFile()) return file;
+    if (isFile(file)) return file;
   }
   return value; // reported as not found
 }
@@ -162,8 +170,8 @@ async function main() {
   let schema = null;
   if (o.schema) {
     const file = findSchema(o.schema);
-    if (!existsSync(file)) throw new Stop(EXIT.usage, `schema not found: ${o.schema}`);
-    try { schema = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { throw new Stop(EXIT.usage, `schema is not valid JSON: ${e.message}`); }
+    if (!isFile(file)) throw new Stop(EXIT.usage, `schema not found: ${o.schema}`);
+    try { schema = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { throw new Stop(EXIT.usage, `schema is not valid JSON: ${file}: ${e.message}`); }
   }
   let task;
   if (o['task-file']) {
@@ -188,11 +196,28 @@ async function main() {
   args.push(...extra);
 
   const env = { ...process.env };
-  if (!o['use-api-key']) { delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_AUTH_TOKEN; }
+  if (!o['use-api-key']) for (const name of PAID_ENV) delete env[name];
+  if (!env.BASH_MAX_TIMEOUT_MS) env.BASH_MAX_TIMEOUT_MS = '1800000';
   const run = command(CLAUDE, args);
   const child = spawn(run.file, run.args, {
     cwd: path.resolve(o.cwd), env, windowsHide: true, windowsVerbatimArguments: Boolean(run.verbatim),
   });
+
+  // When this script is told to stop, Claude stops too. SIGTERM makes Claude Code end its turn, stop the commands it
+  // started and exit; if it is still there 10 seconds later, or a second signal comes, it is ended outright.
+  let stoppedBy = null;
+  const onSignal = (signal) => {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill());
+    } else if (!stoppedBy) {
+      child.kill('SIGTERM');
+      setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 10000).unref();
+    } else {
+      child.kill('SIGKILL');
+    }
+    stoppedBy = stoppedBy || signal;
+  };
+  for (const signal of Object.keys(SIGNALS)) process.on(signal, onSignal);
 
   let buffer = '', err = '', result = null, init = null, rateLimit = null, timedOut = false;
   const onLine = (line) => {
@@ -226,6 +251,7 @@ async function main() {
     child.on('exit', (code) => setTimeout(() => resolve({ code }), 3000).unref());
   });
   clearTimeout(timer);
+  for (const signal of Object.keys(SIGNALS)) process.off(signal, onSignal);
   onLine(buffer);
   child.stdout.destroy();
   child.stderr.destroy();
@@ -235,7 +261,8 @@ async function main() {
     if (outcome.spawnError.code === 'ENOENT') throw new Stop(EXIT.signIn, missing);
     throw new Stop(EXIT.failed, `could not start claude: ${outcome.spawnError.message}`);
   }
-  if (!result && /is not recognized as an internal or external command/i.test(err)) throw new Stop(EXIT.signIn, missing);
+  // cmd.exe says so in the system's language; its exit code 9009 is the same everywhere.
+  if (!result && (outcome.code === 9009 || /is not recognized as an internal or external command/i.test(err))) throw new Stop(EXIT.signIn, missing);
 
   const structured = result ? result.structured_output ?? null : null;
   if (result) {
@@ -252,9 +279,10 @@ async function main() {
       process.stderr.write(`note: Claude did not use the plan login (apiKeySource: ${init.apiKeySource}). `
         + 'If that is not what you meant, look for ANTHROPIC_* variables or an apiKeyHelper in its settings.\n');
     }
-    if (ok) return EXIT.ok;
+    if (ok && !stoppedBy) return EXIT.ok;
   }
 
+  if (stoppedBy) throw new Stop(SIGNALS[stoppedBy], `stopped by ${stoppedBy}; Claude was stopped too. The work so far is in the folder.`);
   if (timedOut) throw new Stop(EXIT.timeout, `the run did not finish within ${minutes} minutes and was stopped.`);
   if (result && result.subtype === 'error_max_turns') {
     throw new Stop(EXIT.failed, 'stopped at --max-turns before finishing; the work so far is in the folder.');

@@ -7,14 +7,9 @@
       "description": "One entry per recording, in the order attached. Text files get no entry.",
       "items": {
         "type": "object",
-        "required": ["file", "verdict", "findings"],
+        "required": ["file", "findings", "verdict"],
         "properties": {
           "file": { "type": "string", "description": "The recording's attached file name, for example file1.mp3." },
-          "verdict": {
-            "type": "string",
-            "enum": ["ok", "problems", "could_not_check"],
-            "description": "ok only if you listened to the whole recording and it matches its text."
-          },
           "findings": {
             "type": "array",
             "items": {
@@ -32,6 +27,11 @@
                 "note": { "type": "string" }
               }
             }
+          },
+          "verdict": {
+            "type": "string",
+            "enum": ["ok", "problems", "could_not_check"],
+            "description": "Decide this last, after the findings: ok only if you listened to the whole recording, it matches its text, and there are no findings."
           }
         }
       }

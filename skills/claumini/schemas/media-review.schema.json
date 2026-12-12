@@ -7,15 +7,9 @@
       "description": "One entry per attached file, in the order attached.",
       "items": {
         "type": "object",
-        "required": ["file", "verdict", "summary", "findings"],
+        "required": ["file", "findings", "summary", "verdict"],
         "properties": {
           "file": { "type": "string", "description": "The attached file name, for example file1.mp4." },
-          "verdict": {
-            "type": "string",
-            "enum": ["ok", "problems", "could_not_check"],
-            "description": "ok only if you went through the whole file and found nothing wrong."
-          },
-          "summary": { "type": "string", "description": "One or two sentences about the file." },
           "findings": {
             "type": "array",
             "description": "Everything you noticed, including things outside the question.",
@@ -29,6 +23,12 @@
                 "certainty": { "type": "string", "enum": ["sure", "unsure"] }
               }
             }
+          },
+          "summary": { "type": "string", "description": "One or two sentences about the file." },
+          "verdict": {
+            "type": "string",
+            "enum": ["ok", "problems", "could_not_check"],
+            "description": "Decide this last, after the findings: ok only if you went through the whole file and found nothing wrong."
           }
         }
       }

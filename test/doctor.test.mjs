@@ -2,7 +2,7 @@
 //   node --test test/doctor.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -13,17 +13,30 @@ const DOCTOR = path.join(HERE, '../skills/claumini/scripts/doctor.mjs');
 const work = mkdtempSync(path.join(os.tmpdir(), 'claumini-doctor-test-'));
 after(() => rmSync(work, { recursive: true, force: true }));
 
+const log = path.join(work, 'agy-call.json');
 function doctor(env = {}, home = path.join(work, 'empty-home')) {
   mkdirSync(home, { recursive: true });
+  rmSync(log, { force: true });
   const clean = { ...process.env };
-  for (const k of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUMINI_MODEL', 'CLAUDE_CONFIG_DIR']) delete clean[k];
+  for (const k of Object.keys(clean)) if (/^(?:ANTHROPIC_|CLAUDE_CODE_USE_|GEMINI_API_KEY$|AGY_ADC_AUTH$|CLAUMINI_MODEL$|CLAUDE_CONFIG_DIR$)/.test(k)) delete clean[k];
   const r = spawnSync(process.execPath, [DOCTOR, '--json'], {
     encoding: 'utf8',
-    env: { ...clean, AGY: path.join(HERE, 'fake-agy.mjs'), CLAUDE: path.join(HERE, 'fake-claude.mjs'), HOME: home, USERPROFILE: home, ...env },
+    env: {
+      ...clean, AGY: path.join(HERE, 'fake-agy.mjs'), CLAUDE: path.join(HERE, 'fake-claude.mjs'), FAKE_AGY_LOG: log, HOME: home, USERPROFILE: home, ...env,
+    },
   });
   const report = JSON.parse(r.stdout);
   return { code: r.status, report, check: (name) => report.checks.find((c) => c.name === name) };
 }
+// A home folder whose agy settings (and global rules) are these.
+function homeWith(name, settings, rules) {
+  const home = path.join(work, name);
+  mkdirSync(path.join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+  if (settings) writeFileSync(path.join(home, '.gemini', 'antigravity-cli', 'settings.json'), JSON.stringify(settings));
+  if (rules) writeFileSync(path.join(home, '.gemini', 'GEMINI.md'), rules);
+  return home;
+}
+const lastAgyCall = () => JSON.parse(readFileSync(log, 'utf8')).args;
 
 test('is ready when both tools are installed and signed in', () => {
   const r = doctor();
@@ -50,9 +63,7 @@ test('says how to install agy when it is missing', () => {
 });
 
 test('notes an API key, a sign-in about to expire and agy settings that matter, without blocking', () => {
-  const home = path.join(work, 'home-with-settings');
-  mkdirSync(path.join(home, '.gemini', 'antigravity-cli'), { recursive: true });
-  writeFileSync(path.join(home, '.gemini', 'antigravity-cli', 'settings.json'), JSON.stringify({ toolPermission: 'strict', useG1Credits: true }));
+  const home = homeWith('home-with-settings', { toolPermission: 'strict', useG1Credits: true }, 'Always answer in French.');
   const soon = new Date(Date.now() + 2 * 86400000).toISOString();
   const r = doctor({ ANTHROPIC_API_KEY: 'sk-test', FAKE_CLAUDE_EXPIRES: soon, CLAUMINI_MODEL: 'some-other-model' }, home);
   assert.equal(r.code, 0, 'notes do not block');
@@ -61,6 +72,55 @@ test('notes an API key, a sign-in about to expire and agy settings that matter, 
   assert.equal(r.check('agy permission setting').detail, 'toolPermission: strict');
   assert.equal(r.check('agy AI credits').ok, false);
   assert.equal(r.check('A Gemini model for media').ok, false);
+  assert.match(r.check('agy global rules').detail, /GEMINI\.md$/);
+});
+
+test('checks the Gemini API key instead of a sign-in when agy runs on one', () => {
+  const home = homeWith('home-api-key', { modelProvider: 'gemini' });
+  // agy keeps no sign-in on this route, so `agy login --status` would say "not signed in".
+  let r = doctor({ FAKE_AGY_MODE: 'not-signed-in', GEMINI_API_KEY: 'test-key' }, home);
+  assert.equal(r.code, 0, JSON.stringify(r.report, null, 2));
+  assert.equal(r.check('Gemini API key for agy').ok, true);
+  assert.equal(r.check('agy signed in'), undefined);
+  assert.match(r.check('agy runs on a Gemini API key').fix, /billing turned on/);
+  r = doctor({ FAKE_AGY_MODE: 'not-signed-in' }, home);
+  assert.equal(r.code, 1);
+  assert.match(r.check('Gemini API key for agy').fix, /GEMINI_API_KEY/);
+});
+
+test('spends no model turn when agy sends slash commands to the model', () => {
+  const home = homeWith('home-no-slash', { disableSlashCommands: true, model: 'Gemini 4 Neon (High)' });
+  let r = doctor({}, home);
+  assert.equal(r.code, 0, JSON.stringify(r.report, null, 2));
+  assert.equal(r.check('A Gemini model for media').detail, 'saved in agy: Gemini 4 Neon (High)');
+  assert.equal(lastAgyCall()[0], 'usage', 'no `-p /model` after `agy usage`');
+  // An agy too old for `agy login --status` cannot be checked without a turn: a note, not a failure.
+  r = doctor({ FAKE_AGY_VERSION: '1.5.10' }, home);
+  assert.equal(r.code, 0, JSON.stringify(r.report, null, 2));
+  assert.equal(r.check('agy signed in').kind, 'note');
+  assert.ok(!lastAgyCall().includes('-p'), 'agy was never given a request');
+});
+
+test('checks the sign-in of an older agy through /usage, and suggests an update', () => {
+  let r = doctor({ FAKE_AGY_VERSION: '1.5.10' });
+  assert.equal(r.code, 0, JSON.stringify(r.report, null, 2));
+  assert.equal(r.check('agy signed in').ok, true);
+  assert.equal(r.check('agy 1.5.28 or newer').ok, false);
+  assert.match(r.check('agy 1.5.28 or newer').fix, /agy update/);
+  r = doctor({ FAKE_AGY_VERSION: '1.5.10', FAKE_AGY_MODE: 'not-signed-in' });
+  assert.equal(r.code, 1);
+  assert.equal(r.check('agy signed in').ok, false);
+});
+
+test('checks the Claude sign-in the way run_claude.mjs uses it, without API keys', () => {
+  // A key in the environment would make `claude auth status` say "signed in", although run_claude.mjs leaves it out.
+  let r = doctor({ ANTHROPIC_API_KEY: 'sk-test', FAKE_CLAUDE_MODE: 'not-signed-in' });
+  assert.equal(r.check('Claude Code signed in').ok, false);
+  assert.match(r.check('No Anthropic API key in the environment').detail, /ANTHROPIC_API_KEY/);
+  // A key that comes from Claude Code's own settings is used by every claude -p run.
+  r = doctor({ FAKE_CLAUDE_HELPER: '1' });
+  assert.equal(r.check('Claude Code uses your plan').ok, false);
+  assert.match(r.check('Claude Code uses your plan').detail, /apiKeyHelper/);
 });
 
 test('treats Claude Code as optional: only scripts that start Claude need its sign-in', () => {

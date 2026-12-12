@@ -4,10 +4,11 @@
 //   node doctor.mjs          a readable checklist
 //   node doctor.mjs --json   the same, as JSON: {"ready": true, "checks": [{"name", "kind", "required", "ok", "detail", "fix"}]}
 //
-// Required: Node.js 18.3+, agy installed and signed in. Optional: Claude Code installed and signed in (needed to start
-// Claude from a script, as run_claude.mjs and the examples do), ffmpeg. Notes, which never block: an old agy, a model
-// that is not a Gemini model, agy settings that change how headless runs behave or what they cost, a Claude sign-in
-// about to expire, an Anthropic API key in the environment.
+// Required: Node.js 18.3+, agy installed and signed in (or, when agy's settings say "modelProvider": "gemini", a
+// GEMINI_API_KEY). Optional: Claude Code installed and signed in (needed to start Claude from a script, as
+// run_claude.mjs and the examples do), ffmpeg. Notes, which never block: an old agy, a model that is not a Gemini model,
+// agy settings and global rules that change how headless runs behave or what they cost, a Claude sign-in about to
+// expire, an Anthropic API key that Claude Code would use instead of the plan.
 // Exit codes: 0 every required piece is ready, 1 something required is missing, 2 bad arguments.
 // It only looks: it installs nothing, signs nothing in and starts no model turn. AGY and CLAUDE override where the two
 // tools are found, as in ask_gemini.mjs and run_claude.mjs.
@@ -20,6 +21,9 @@ import { fileURLToPath } from 'node:url';
 const AGY = process.env.AGY || 'agy';
 const CLAUDE = process.env.CLAUDE || 'claude';
 const RECOMMENDED_AGY = [1, 5, 28]; // sign-in status, quota and media fixes
+// What run_claude.mjs leaves out of Claude's environment, because with -p each of them wins over the plan login.
+const PAID_ENV = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
+  'ANTHROPIC_ORGANIZATION_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
 
 // --help prints the comment at the top of this file, so the help and the file's own notes never disagree.
 function helpText() {
@@ -43,15 +47,16 @@ if (unknown.length) {
 }
 const asJson = argv.includes('--json');
 
+// Only for the fixed arguments this file passes: it is no general quoting for cmd.exe.
 const winQuote = (arg) => (/^[\w\-.:\\/=@]+$/.test(arg) ? arg : `"${arg.replace(/"/g, '""')}"`);
 
 // Run a tool and capture its output. It gets no input and, on macOS and Linux, no terminal: so a tool that is not signed
 // in reports it instead of waiting for a code to be typed. On Windows, a program that is not an .exe (such as an
 // npm-installed claude.cmd) only starts through cmd.exe, which is tried when starting it directly fails.
-function tool(cmd, args) {
+function tool(cmd, args, env = process.env) {
   const start = (file, argv, shell) => new Promise((resolve) => {
     const child = spawn(file, argv, {
-      shell, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', env: { ...process.env, NO_COLOR: '1' },
+      shell, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', env: { ...env, NO_COLOR: '1' },
     });
     let text = '';
     child.stdout.setEncoding('utf8');
@@ -66,7 +71,8 @@ function tool(cmd, args) {
   });
   const finish = (r) => {
     const text = r.text.trim();
-    const missing = (r.error && r.error.code === 'ENOENT') || /is not recognized as an internal or external command/i.test(text);
+    // cmd.exe says a program is missing in the system's language, but always with exit code 9009.
+    const missing = (r.error && r.error.code === 'ENOENT') || r.status === 9009 || /is not recognized as an internal or external command/i.test(text);
     return { ok: !r.error && r.status === 0, status: r.status, missing, text, firstLine: text.split(/\r?\n/)[0] || '' };
   };
   if (/\.[cm]?js$/i.test(cmd)) return start(process.execPath, [cmd, ...args], false).then(finish);
@@ -90,6 +96,10 @@ const checks = [];
 const add = (name, kind, ok, detail, fix) => checks.push({ name, kind, required: kind === 'required', ok, detail, fix: ok ? undefined : fix });
 const SIGNED_OUT = /not (?:signed|logged) in|authentication required|agy login|unauthenticated|sign in/i;
 
+function readJson(file) {
+  try { return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) : null; } catch { return null; /* not plain JSON */ }
+}
+
 async function checkAgy() {
   const installed = await tool(AGY, ['--version']);
   add('Antigravity CLI (agy) installed', 'required', installed.ok, installed.ok ? installed.firstLine : installed.text.slice(0, 300) || 'not found',
@@ -103,32 +113,52 @@ async function checkAgy() {
     add(`agy ${RECOMMENDED_AGY.join('.')} or newer`, 'note', false, `agy ${v.join('.')}`,
       'Run `agy update`: newer versions fix sign-in races, quota retries and media handling, and have `agy login --status`.');
   }
+  // Settings of the user's own agy apply to every headless run, and decide how it signs in.
+  const settings = readJson(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json')) || {};
+  // With this setting, a request that starts with "/" goes to the model as typed: a slash command would cost a turn.
+  const slashOff = settings.disableSlashCommands === true;
 
-  // `agy login --status` exits 0 when signed in (1.5.28+). Older versions answer `agy -p "/usage"` without a model turn.
-  let signedIn;
-  let detail;
-  if (v.length === 3 && !older(v, [1, 5, 28])) {
-    const status = await tool(AGY, ['login', '--status']);
-    signedIn = status.ok;
-    detail = status.firstLine;
+  let signedIn = false;
+  if (settings.modelProvider === 'gemini') {
+    // The API-key route: agy keeps no sign-in, has no `agy usage`, and reads the key from GEMINI_API_KEY only.
+    signedIn = Boolean(process.env.GEMINI_API_KEY);
+    add('Gemini API key for agy', 'required', signedIn,
+      signedIn ? 'GEMINI_API_KEY is set (modelProvider: gemini)' : 'modelProvider is "gemini" in agy\'s settings, but GEMINI_API_KEY is not set',
+      'Set GEMINI_API_KEY in the environment Claude runs in (agy reads no other variable and no .env file), '
+      + 'or remove "modelProvider" from agy\'s settings to use your plan with `agy login`.');
+    add('agy runs on a Gemini API key', 'note', false, 'modelProvider: gemini',
+      'Requests go to the Gemini API with your key and are billed per use; `agy login` and `agy usage` do not apply. Use a key from a '
+      + 'Google Cloud project with billing turned on: on the free tier, Google may use what you send to improve its products, and people may review it.');
+  } else if ((v.length === 3 && !older(v, [1, 5, 28])) || !slashOff) {
+    let detail;
+    if (v.length === 3 && !older(v, [1, 5, 28])) {
+      // `agy login --status` exits 0 when signed in (1.5.28+).
+      const status = await tool(AGY, ['login', '--status']);
+      signedIn = status.ok;
+      detail = status.firstLine;
+    } else {
+      // Older versions answer `agy -p "/usage"` without a model turn.
+      const usage = await tool(AGY, ['-p', '/usage', '--output-format', 'json']);
+      const env = envelopeOf(usage.text);
+      signedIn = usage.ok && !SIGNED_OUT.test(env ? `${env.error || ''}` : usage.text) && (!env || String(env.status || 'SUCCESS').toUpperCase() === 'SUCCESS');
+      detail = env && env.response ? String(env.response).split(/\r?\n/).slice(0, 3).join(' | ') : usage.firstLine;
+    }
+    if (signedIn && !older(v, [1, 5, 22])) {
+      const usage = await tool(AGY, ['usage']);
+      if (usage.ok && usage.text) detail = usage.text.split(/\r?\n/).filter(Boolean).slice(0, 3).join(' | ');
+    }
+    agySignIn(signedIn, detail, 'required');
   } else {
-    const usage = await tool(AGY, ['-p', '/usage', '--output-format', 'json']);
-    const env = envelopeOf(usage.text);
-    signedIn = usage.ok && !SIGNED_OUT.test(env ? `${env.error || ''}` : usage.text) && (!env || String(env.status || 'SUCCESS').toUpperCase() === 'SUCCESS');
-    detail = env && env.response ? String(env.response).split(/\r?\n/).slice(0, 3).join(' | ') : usage.firstLine;
+    signedIn = true; // cannot tell without spending a turn; ask_gemini.mjs will say so if it is not
+    add('agy signed in', 'note', false, 'not checked: this agy has no `agy login --status`, and disableSlashCommands is on',
+      'Run `agy update`, then this check again.');
   }
-  if (signedIn && !older(v, [1, 5, 22])) {
-    const usage = await tool(AGY, ['usage']);
-    if (usage.ok && usage.text) detail = usage.text.split(/\r?\n/).filter(Boolean).slice(0, 3).join(' | ');
-  }
-  add('agy signed in', 'required', signedIn, String(detail || (signedIn ? 'signed in' : 'not signed in')).slice(0, 300),
-    'Run `agy login` in a terminal (it opens a browser; over SSH use `agy login --no-browser`) and sign in with the Google account '
-    + 'that has your Gemini plan. This is a step for the person, not for Claude.');
   if (!signedIn) return;
 
   // Media and images need a Gemini model; agy uses whatever model was last saved in it unless one is named.
   let model = process.env.CLAUMINI_MODEL ? `CLAUMINI_MODEL=${process.env.CLAUMINI_MODEL}` : '';
-  if (!model) {
+  if (!model && typeof settings.model === 'string' && settings.model) model = `saved in agy: ${settings.model}`;
+  if (!model && !slashOff) {
     const current = await tool(AGY, ['-p', '/model', '--output-format', 'json']);
     const env = envelopeOf(current.text);
     if (current.ok && env && env.response) model = String(env.response).split(/\r?\n/)[0];
@@ -138,28 +168,39 @@ async function checkAgy() {
       'Media and images need a Gemini model. Pass --model with a gemini-* name from `agy models`, or set CLAUMINI_MODEL.');
   }
 
-  // Settings of the user's own agy apply to every headless run.
-  const settingsFile = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
-  let settings = null;
-  try { settings = existsSync(settingsFile) ? JSON.parse(readFileSync(settingsFile, 'utf8')) : null; } catch { /* not plain JSON */ }
-  if (settings) {
-    if (settings.toolPermission === 'strict') {
-      add('agy permission setting', 'note', false, 'toolPermission: strict',
-        'agy then asks before every action, which a headless run cannot answer, so Gemini may be unable to open the files.');
-    }
-    if (settings.toolPermission === 'always-proceed') {
-      add('agy permission setting', 'note', false, 'toolPermission: always-proceed',
-        'agy then runs commands without asking. ask_gemini.mjs keeps each run in a temporary folder with a sandbox, but the default setting is safer.');
-    }
-    if (settings.useG1Credits === true) {
-      add('agy AI credits', 'note', false, 'useG1Credits: true',
-        'When the plan\'s quota runs out, agy spends AI credits, which cost money. Turn "Use AI Credits" off if you want no usage-based bills.');
-    }
-    if (settings.modelProvider === 'gemini') {
-      add('agy model provider', 'note', false, 'modelProvider: gemini',
-        'agy uses a Gemini API key, billed per use, instead of your plan. That is fine if it is what you want.');
+  if (settings.toolPermission === 'strict') {
+    add('agy permission setting', 'note', false, 'toolPermission: strict',
+      'agy then asks before every action, which a headless run cannot answer, so Gemini may be unable to open the files.');
+  }
+  if (settings.toolPermission === 'always-proceed') {
+    add('agy permission setting', 'note', false, 'toolPermission: always-proceed',
+      'agy then runs Gemini\'s actions, commands included, without asking, and its sandbox does nothing where the system offers none. '
+      + 'ask_gemini.mjs asks Gemini not to run commands and warns on every run, but the default setting is the safe one.');
+  }
+  if (settings.useG1Credits === true) {
+    add('agy AI credits', 'note', false, 'useG1Credits: true',
+      'When the plan\'s quota runs out, agy spends AI credits, which cost money. Turn "Use AI Credits" off if you want no usage-based bills.');
+  }
+  if (slashOff) {
+    add('agy slash commands', 'note', false, 'disableSlashCommands: true',
+      'Fine for ask_gemini.mjs. This check then skips `-p /model` and `-p /usage`, which would each cost a model turn.');
+  }
+  // Global rules reach every agy run, these ones too.
+  for (const name of ['GEMINI.md', 'AGENTS.md']) {
+    const file = path.join(os.homedir(), '.gemini', name);
+    let text = '';
+    try { text = readFileSync(file, 'utf8').trim(); } catch { /* none */ }
+    if (text) {
+      add('agy global rules', 'note', false, file,
+        'agy follows these rules in every run, ask_gemini.mjs\'s too. If answers come back in an odd shape or language, look there first.');
     }
   }
+}
+
+function agySignIn(signedIn, detail, kind) {
+  add('agy signed in', kind, signedIn, String(detail || (signedIn ? 'signed in' : 'not signed in')).slice(0, 300),
+    'Run `agy login` in a terminal (it opens a browser; over SSH use `agy login --no-browser`) and sign in with the Google account '
+    + 'that has your Gemini plan. This is a step for the person, not for Claude.');
 }
 
 // Claude Code is optional here: inside Claude Code the skill needs nothing more, and only starting Claude from a script
@@ -170,7 +211,10 @@ async function checkClaude() {
   add('Claude Code installed', 'optional', installed.ok, installed.ok ? installed.firstLine : installed.text.slice(0, 300) || 'not found',
     `Install Claude Code (https://claude.com/claude-code) and open a new terminal (or set CLAUDE to its full path).${needed}`);
   if (installed.ok) {
-    const status = await tool(CLAUDE, ['auth', 'status', '--json']);
+    // Asked the way run_claude.mjs starts Claude: without the variables that would bill an API key or a cloud account.
+    const plain = { ...process.env };
+    for (const name of PAID_ENV) delete plain[name];
+    const status = await tool(CLAUDE, ['auth', 'status', '--json'], plain);
     let info = {};
     try { info = JSON.parse(status.text.slice(status.text.indexOf('{'))); } catch { /* older versions print text */ }
     const where = process.env.CLAUDE_CONFIG_DIR ? ` (settings folder ${process.env.CLAUDE_CONFIG_DIR})` : '';
@@ -178,16 +222,21 @@ async function checkClaude() {
     add('Claude Code signed in', 'optional', info.loggedIn === true,
       info.loggedIn ? `signed in with ${info.authMethod || 'an account'}${until}${where}` : status.text.slice(0, 300),
       `Run \`claude auth login\`${where ? ' with the same CLAUDE_CONFIG_DIR' : ''} in a terminal and sign in. This is a step for the person, not for Claude.${needed}`);
+    if (info.authMethod === 'api_key') {
+      add('Claude Code uses your plan', 'note', false, `uses an API key from ${info.apiKeySource || 'its settings'}`,
+        'Its settings give Claude Code an API key (an apiKeyHelper or an env block), so claude -p runs, run_claude.mjs\'s too, are '
+        + 'billed on the API. Remove it from the settings if you want your plan to be used.');
+    }
     const left = info.loggedIn && info.loginExpiresAt ? Date.parse(info.loginExpiresAt) - Date.now() : NaN;
     if (left < 10 * 86400000) {
       add('Claude Code sign-in not about to expire', 'note', false, `expires ${String(info.loginExpiresAt).slice(0, 10)}`,
         `Run \`claude auth login\`${where ? ' with the same CLAUDE_CONFIG_DIR' : ''} again soon: using Claude does not extend the sign-in.`);
     }
   }
-  // With claude -p, a key in the environment always wins over the plan login, and its use is billed on the API.
-  const keys = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'].filter((k) => process.env[k]);
-  add('No Anthropic API key in the environment', 'note', keys.length === 0, keys.length ? `${keys.join(' and ')} set` : 'none set',
-    'claude -p would use this key, billed on the API, instead of your plan. run_claude.mjs and the example panel leave it out of their runs; '
+  // With claude -p, a key or a cloud provider in the environment always wins over the plan login, and is billed.
+  const keys = PAID_ENV.filter((k) => process.env[k]);
+  add('No Anthropic API key in the environment', 'note', keys.length === 0, keys.length ? `${keys.join(', ')} set` : 'none set',
+    'claude -p would use this instead of your plan, billed per use. run_claude.mjs and the example panel leave it out of their runs; '
     + 'remove it from your environment if you start claude -p yourself and want your plan to be used.');
 }
 

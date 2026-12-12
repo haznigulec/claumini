@@ -30,12 +30,12 @@ const SPOKEN = {
   'AUDIO-control': CONTROL_TEXT,
 };
 
-function check(args, mode = 'narration') {
+function check(args, mode = 'narration', env = {}) {
   const r = spawnSync(process.execPath, [CHECK, ...args], {
     cwd: work, encoding: 'utf8',
-    env: { ...process.env, AGY: path.join(HERE, 'fake-agy.mjs'), FAKE_AGY_MODE: mode, FAKE_SPOKEN: JSON.stringify(SPOKEN), CLAUMINI_TMP: path.join(work, 'runs') },
+    env: { ...process.env, AGY: path.join(HERE, 'fake-agy.mjs'), FAKE_AGY_MODE: mode, FAKE_SPOKEN: JSON.stringify(SPOKEN), CLAUMINI_TMP: path.join(work, 'runs'), ...env },
   });
-  return { code: r.status, err: r.stderr, json: () => JSON.parse(r.stdout) };
+  return { code: r.status, out: r.stdout, err: r.stderr, json: () => JSON.parse(r.stdout) };
 }
 
 test('reports the differences of a recording without a control', () => {
@@ -58,11 +58,38 @@ test('trusts the result when the planted mistake is caught (any position, any wo
   }
 });
 
-test('exits 6 when Gemini misses the planted mistake', () => {
+test('exits 7 when Gemini misses the planted mistake', () => {
   const r = check(['--text', files.text, '--control', files.control, '--control-text', files.controlText, files.take1], 'narration-deaf');
   assert.equal(r.code, 7, r.err);
   assert.equal(r.json().control.caught, false);
   assert.match(r.err, /not reliable/);
+});
+
+test('counts what Gemini reports in the control recording besides the planted mistake', () => {
+  // The control recording really says "a" for "the" too, so its report has one finding too many. (Mistakes are only
+  // planted in words of four or more letters, so this one can never be taken for the planted one.)
+  const spoken = { ...SPOKEN, 'AUDIO-control': CONTROL_TEXT.replace(' the ', ' a ') };
+  for (let i = 0; i < 6; i++) {
+    const r = check(['--text', files.text, '--control', files.control, '--control-text', files.controlText, files.take1], 'narration', { FAKE_SPOKEN: JSON.stringify(spoken) });
+    assert.equal(r.code, 0, r.err);
+    const out = r.json();
+    assert.equal(out.control.caught, true, JSON.stringify(out.control));
+    assert.equal(out.control.false_alarms, 1, JSON.stringify(out.control));
+    assert.deepEqual(out.control.takes[0].false_alarms.map((f) => [f.heard, f.expected]), [['a', 'the']]);
+  }
+});
+
+test('a finding makes the status "problems", whatever verdict Gemini gave', () => {
+  const r = check(['--text', files.text, files.take1], 'narration-says-ok');
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().status, 'problems');
+});
+
+test('fails, and prints no result, when ask_gemini.mjs is killed', () => {
+  const r = check(['--text', files.text, files.take1], 'kill-parent');
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /stopped by SIGKILL/);
+  assert.equal(r.out, '');
 });
 
 test('marks findings that a second take confirms', () => {

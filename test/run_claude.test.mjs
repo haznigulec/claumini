@@ -2,7 +2,7 @@
 //   node --test test/run_claude.test.mjs
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -16,12 +16,15 @@ mkdirSync(tree);
 after(() => rmSync(work, { recursive: true, force: true, maxRetries: 5 }));
 
 let n = 0;
-function runClaude(args, { input = 'Fix the failing test in src/player.js.', env = {} } = {}) {
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+function runClaude(args, { input = 'Fix the failing test in src/player.js.', env = {}, cwd, started } = {}) {
   const log = path.join(work, `claude-${++n}.json`);
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [SCRIPT, ...args], {
-      env: { ...process.env, CLAUDE: path.join(HERE, 'fake-claude.mjs'), FAKE_CLAUDE_LOG: log, ...env },
+      cwd, env: { ...process.env, CLAUDE: path.join(HERE, 'fake-claude.mjs'), FAKE_CLAUDE_LOG: log, ...env },
     });
+    if (started) started(child);
     let out = '', err = '';
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
@@ -40,9 +43,11 @@ function runClaude(args, { input = 'Fix the failing test in src/player.js.', env
 
 const valueOf = (args, flag) => args[args.indexOf(flag) + 1];
 
+// What would make claude -p bill an API key or a cloud account instead of the plan.
+const BILLED = { ANTHROPIC_API_KEY: 'sk-test', ANTHROPIC_AUTH_TOKEN: 'tok-test', ANTHROPIC_PROFILE: 'work', CLAUDE_CODE_USE_BEDROCK: '1' };
+
 test('runs claude unattended in the given folder with the task on standard input', async () => {
-  const r = await runClaude(['--cwd', tree, '--allow', 'Read,Edit', '--allow', 'Bash(npm test *)'],
-    { env: { ANTHROPIC_API_KEY: 'sk-test', ANTHROPIC_AUTH_TOKEN: 'tok-test' } });
+  const r = await runClaude(['--cwd', tree, '--allow', 'Read,Edit', '--allow', 'Bash(npm test *)'], { env: { ...BILLED, BASH_MAX_TIMEOUT_MS: '' } });
   assert.equal(r.code, 0, r.err);
   assert.deepEqual(r.json, {
     ok: true, subtype: 'success', result: 'Done ✓', structured: null, turns: 3, session_id: 'fake-session', denied: [], api_key_source: 'none',
@@ -59,6 +64,8 @@ test('runs claude unattended in the given folder with the task on standard input
   assert.equal(r.call.input, 'Fix the failing test in src/player.js.');
   assert.equal(r.call.apiKey, false, 'an API key would be billed instead of the plan');
   assert.equal(r.call.authToken, false);
+  assert.deepEqual(r.call.billed, [], 'nothing that is billed instead of the plan reaches claude');
+  assert.equal(r.call.bashMaxTimeout, '1800000', 'Claude may give a long command up to 30 minutes');
   assert.match(r.err, /Running the tests first\./);
   assert.match(r.err, /-> Bash: npm test/);
 });
@@ -69,12 +76,12 @@ test('reads the task from a file, returns the structured answer, and passes extr
   writeFileSync(schema, JSON.stringify(shape));
   const taskFile = path.join(work, 'task.md');
   writeFileSync(taskFile, 'Fix the pause after "Chapter 1".');
-  const r = await runClaude(['--cwd', tree, '--task-file', taskFile, '--schema', schema, '--model', 'opus', '--max-turns', '7', '--quiet',
+  const r = await runClaude(['--cwd', tree, '--task-file', taskFile, '--schema', schema, '--model', 'test-model', '--max-turns', '7', '--quiet',
     '--', '--settings', '{"disableAllHooks":true}'], { input: '' });
   assert.equal(r.code, 0, r.err);
   assert.deepEqual(r.json.structured, { status: 'fixed', summary: 'Fixed it ✓' });
   assert.deepEqual(JSON.parse(valueOf(r.call.args, '--json-schema')), shape);
-  assert.equal(valueOf(r.call.args, '--model'), 'opus');
+  assert.equal(valueOf(r.call.args, '--model'), 'test-model');
   assert.equal(valueOf(r.call.args, '--max-turns'), '7');
   assert.equal(valueOf(r.call.args, '--settings'), '{"disableAllHooks":true}');
   assert.ok(!r.call.args.includes('--allowedTools'), 'no rules, no flag');
@@ -82,12 +89,29 @@ test('reads the task from a file, returns the structured answer, and passes extr
   assert.equal(r.err, '', '--quiet prints no progress');
 });
 
+test('passes awkward arguments unchanged through an npm-style claude.cmd', { skip: process.platform !== 'win32' && 'only Windows starts a .cmd through cmd.exe' }, async () => {
+  // npm installs claude as a .cmd file that hands its arguments on with %*, so cmd.exe reads each one twice.
+  const shim = path.join(work, 'claude shim', 'claude.cmd');
+  mkdirSync(path.dirname(shim), { recursive: true });
+  writeFileSync(shim, `@"${process.execPath}" "${path.join(HERE, 'fake-claude.mjs')}" %*\r\n`);
+  const awkward = ['a&b|c<d>e', 'quote"inside', '100% sure', '%PATH%', 'trailing\\', 'C:\\dir with space\\', '(paren) ^caret !bang', '{"disableAllHooks":true}', ''];
+  const r = await runClaude(['--cwd', tree, '--allow', 'Bash(npm test *)', '--quiet', '--', '--settings', ...awkward], { env: { CLAUDE: shim } });
+  assert.equal(r.code, 0, r.err);
+  const at = r.call.args.indexOf('--settings');
+  assert.deepEqual(r.call.args.slice(at + 1, at + 1 + awkward.length), awkward);
+  assert.equal(valueOf(r.call.args, '--allowedTools'), 'Bash(npm test *)');
+});
+
 test('keeps the API key only when asked', async () => {
-  const r = await runClaude(['--cwd', tree, '--use-api-key', '--quiet'], { env: { ANTHROPIC_API_KEY: 'sk-test' } });
+  const r = await runClaude(['--cwd', tree, '--use-api-key', '--quiet'], { env: { ...BILLED, BASH_MAX_TIMEOUT_MS: '60000' } });
   assert.equal(r.code, 0, r.err);
   assert.equal(r.call.apiKey, true);
+  assert.deepEqual(r.call.billed, Object.keys(BILLED).sort((a, b) => BILLED_ORDER.indexOf(a) - BILLED_ORDER.indexOf(b)));
   assert.equal(r.json.api_key_source, 'ANTHROPIC_API_KEY');
+  assert.equal(r.call.bashMaxTimeout, '60000', 'a limit the user set is kept');
 });
+const BILLED_ORDER = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
+  'ANTHROPIC_ORGANIZATION_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
 
 test('lists the calls that were refused', async () => {
   const r = await runClaude(['--cwd', tree, '--quiet'], { env: { FAKE_CLAUDE_MODE: 'denied' } });
@@ -130,11 +154,12 @@ test('reports a run that ended without a result', async () => {
 });
 
 test('asks a run to stop at the time limit, and stops it if it does not listen', async () => {
-  const polite = await runClaude(['--cwd', tree, '--minutes', '0.01', '--quiet'], { env: { FAKE_CLAUDE_MODE: 'hang' } });
+  const polite = await runClaude(['--cwd', tree, '--minutes', '0.03', '--quiet'], { env: { FAKE_CLAUDE_MODE: 'hang' } });
   assert.equal(polite.code, 5);
   assert.match(polite.err, /did not finish within/);
   if (process.platform !== 'win32') {
     // SIGINT let it end the turn, so its result still arrives.
+    assert.ok(polite.json, `a result was expected:\n${polite.err}`);
     assert.equal(polite.json.ok, false);
     assert.equal(polite.json.subtype, 'error_during_execution');
   }
@@ -143,8 +168,27 @@ test('asks a run to stop at the time limit, and stops it if it does not listen',
   assert.equal(stubborn.json, null);
 });
 
+test('stops claude when it is stopped itself', { skip: process.platform === 'win32' && 'Windows has no SIGTERM to catch' }, async () => {
+  const pidFile = path.join(work, 'claude.pid');
+  rmSync(pidFile, { force: true });
+  const r = await runClaude(['--cwd', tree, '--minutes', '5', '--quiet'], {
+    env: { FAKE_CLAUDE_MODE: 'hang', FAKE_CLAUDE_PIDFILE: pidFile },
+    started: async (child) => {
+      for (let i = 0; i < 100 && !existsSync(pidFile); i++) await sleep(50);
+      child.kill('SIGTERM');
+    },
+  });
+  assert.equal(r.code, 143, r.err);
+  assert.match(r.err, /stopped by SIGTERM/);
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  for (let i = 0; i < 40 && alive(pid); i++) await sleep(50);
+  assert.ok(!alive(pid), 'claude is stopped too');
+});
+
 test('finds a bundled schema by name, and prints its notes for --help', async () => {
-  const r = await runClaude(['--cwd', tree, '--schema', 'fix-result', '--quiet']);
+  // A folder with the same name where it runs is not a schema.
+  mkdirSync(path.join(work, 'fix-result'), { recursive: true });
+  const r = await runClaude(['--cwd', tree, '--schema', 'fix-result', '--quiet'], { cwd: work });
   assert.equal(r.code, 0, r.err);
   const bundled = JSON.parse(readFileSync(path.join(HERE, '../skills/claumini/schemas/fix-result.schema.json'), 'utf8'));
   assert.deepEqual(JSON.parse(valueOf(r.call.args, '--json-schema')), bundled);

@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Stands in for the Antigravity CLI in the tests. FAKE_AGY_MODE picks what it does; FAKE_AGY_LOG records how it was
-// called (arguments, the real path of its working folder, and the files in it). FAKE_AGY_ANSWER (JSON) replaces the
-// structured answer. The envelope has the fields agy documents: status in capitals, conversation_id, usage, ...
+// called (arguments, the real path of its working folder, the files in it, and which key variables it was given).
+// FAKE_AGY_ANSWER (JSON) replaces the structured answer, FAKE_AGY_VERSION the version it reports (default 1.5.30).
+// The envelope has the fields agy documents: status in capitals, conversation_id, usage, ...
+import { spawn } from 'node:child_process';
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +11,10 @@ import path from 'node:path';
 const args = process.argv.slice(2);
 const mode = process.env.FAKE_AGY_MODE || 'ok';
 if (process.env.FAKE_AGY_LOG) {
-  writeFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({ cwd: realpathSync.native(process.cwd()), args, files: readdirSync(process.cwd()) }));
+  writeFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({
+    cwd: realpathSync.native(process.cwd()), args, files: readdirSync(process.cwd()),
+    keys: Object.keys(process.env).filter((k) => /^(?:ANTHROPIC_|GEMINI_|GITHUB_TOKEN|OPENAI_|CLAUDE_CODE_OAUTH)/i.test(k)).sort(),
+  }));
 }
 const structured = process.env.FAKE_AGY_ANSWER ? JSON.parse(process.env.FAKE_AGY_ANSWER) : { ok: true };
 const envelope = (extra) => JSON.stringify({
@@ -17,10 +22,21 @@ const envelope = (extra) => JSON.stringify({
   usage: { input_tokens: 30, output_tokens: 12, total_tokens: 42 }, ...extra,
 });
 const signedOut = /not-signed-in|auth-required/.test(mode);
+// A picture as the real CLI saves it: JPEG bytes (FAKE_IMAGE_BYTES=jpeg) or plain text standing in for an image.
+const imageBytes = () => (process.env.FAKE_IMAGE_BYTES === 'jpeg'
+  ? Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('JFIF IMAGEDATA')]) : Buffer.from('IMAGEDATA'));
+const brain = (...parts) => path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', ...parts);
+// A helper process that keeps running (and, unless detached, keeps agy's output open); its process id goes to
+// FAKE_AGY_PIDFILE so the tests can check that it was stopped.
+function helper(seconds) {
+  const child = spawn(process.execPath, ['-e', `setTimeout(() => {}, ${seconds * 1000})`], { stdio: ['ignore', 'inherit', 'inherit'] });
+  if (process.env.FAKE_AGY_PIDFILE) writeFileSync(process.env.FAKE_AGY_PIDFILE, String(child.pid));
+  return child;
+}
 
 // The commands doctor.mjs uses.
 if (args[0] === '--version') {
-  console.log('1.5.30');
+  console.log(process.env.FAKE_AGY_VERSION || '1.5.30');
   process.exit(0);
 }
 if (args[0] === 'login' && args.includes('--status')) {
@@ -32,6 +48,10 @@ if (args[0] === 'usage') {
   process.exit(0);
 }
 if (args[0] === '-p' && /^\/(usage|model)$/.test(args[1])) {
+  if (signedOut) {
+    console.error('authentication required');
+    process.exit(1);
+  }
   console.log(envelope({ response: args[1] === '/model' ? 'Current model: gemini-4-neon-high' : 'Gemini models: 80% left', structured_output: undefined }));
   process.exit(0);
 }
@@ -71,6 +91,10 @@ switch (mode) {
     console.error('authentication required');
     process.exitCode = 1;
     break;
+  case 'verify-account':
+    console.error('AGY_ERROR: {"short_error":"Verify your account to continue using Antigravity. https://example.com/verify","status":"PERMISSION_DENIED","error_code":403}');
+    process.exitCode = 3;
+    break;
   case 'quota':
     console.error('Error 429 RESOURCE_EXHAUSTED: quota exceeded for this account');
     process.exitCode = 1;
@@ -92,12 +116,19 @@ switch (mode) {
   case 'status-canceled':
     console.log(envelope({ status: 'CANCELED' }));
     break;
+  case 'status-waiting':
+    console.log(envelope({ status: 'WAITING', response: '' }));
+    break;
   case 'reported-error':
     console.log(envelope({ status: 'ERROR', error: 'model unavailable', response: '', structured_output: undefined }));
     process.exitCode = 1;
     break;
   case 'bad-model':
-    console.log(envelope({ status: 'ERROR', error: 'invalid model selection "gemini-9". Available models: gemini-4-neon-high, gemini-4-neon', response: '' }));
+    // As agy's headless docs show it: the list of models on indented lines after "Available models:".
+    console.log(envelope({
+      conversation_id: '', status: 'ERROR', response: '', num_turns: 0, structured_output: undefined,
+      error: 'invalid model selection (--model "gemini-9" --effort ""): model gemini-9 is not recognized as a known model or custom model in settings\nAvailable models:\n  Gemini 4 Neon (High)\n  gemini-4-neon-high\n',
+    }));
     process.exitCode = 1;
     break;
   case 'print-timeout':
@@ -123,6 +154,12 @@ switch (mode) {
     console.log(envelope());
     setInterval(() => {}, 1000);
     break;
+  case 'helper-keeps-output':
+    // Answers and exits, but a process it started still holds the output open.
+    helper(30);
+    console.log(envelope());
+    process.exit(0);
+    break;
   case 'slow': {
     const start = Date.now();
     setTimeout(() => {
@@ -132,29 +169,45 @@ switch (mode) {
     break;
   }
   case 'hang':
-    setTimeout(() => {}, 60000);
+    // Never answers and never exits by itself, and has a helper process of its own: both must be stopped.
+    helper(600).unref();
+    setInterval(() => {}, 1000);
     break;
   case 'empty':
     console.log(JSON.stringify({ status: 'SUCCESS', response: '', usage: {} }));
     break;
+  case 'silent':
+    // Exits cleanly without printing anything (agy has been seen to drop its output now and then).
+    break;
   case 'image': {
     // The real CLI saves the picture in its own folder (FAKE_IMAGE_DIR here) and replies with the path.
     const file = path.join(process.env.FAKE_IMAGE_DIR, `generated image${process.env.FAKE_IMAGE_EXT || '.png'}`);
-    writeFileSync(file, 'IMAGEDATA');
+    writeFileSync(file, imageBytes());
     const reply = process.env.FAKE_IMAGE_REPLY === 'sentence' ? `I saved the image to ${file}. Enjoy!`
-      : process.env.FAKE_IMAGE_REPLY === 'backticks' ? `\`${file}\`` : file;
+      : process.env.FAKE_IMAGE_REPLY === 'backticks' ? `\`${file}\``
+        : process.env.FAKE_IMAGE_REPLY === 'variant' ? `Based on ${process.env.FAKE_IMAGE_OLD}, I made ${file}.`
+          : process.env.FAKE_IMAGE_REPLY === 'old-only' ? `I could not make a variant of ${process.env.FAKE_IMAGE_OLD}.` : file;
+    if (process.env.FAKE_IMAGE_REPLY === 'old-only') writeFileSync(file, imageBytes()); // made, but the reply names the old one
     console.log(envelope({ response: reply }));
     break;
   }
+  case 'image-none':
+    console.log(envelope({ response: `I could not make it. See ${process.env.FAKE_IMAGE_OLD}.` }));
+    break;
   case 'image-in-cwd':
-    writeFileSync('picture.png', 'IMAGEDATA');
+    writeFileSync('picture.png', imageBytes());
     console.log(envelope({ response: 'Done.' }));
     break;
   case 'image-in-brain': {
     // Since agy 1.2.16 a sub-agent saves the picture with the conversation, under ~/.gemini/antigravity-cli/brain/.
-    const folder = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', 'conv-123', 'artifacts');
+    const folder = brain(process.env.FAKE_BRAIN_CONVERSATION || 'conv-123', 'artifacts');
     mkdirSync(folder, { recursive: true });
-    writeFileSync(path.join(folder, 'reading_cat_1.jpg'), 'IMAGEDATA');
+    writeFileSync(path.join(folder, 'reading_cat_1.jpg'), imageBytes());
+    if (process.env.FAKE_BRAIN_OTHER) {
+      // Another agy session saves a picture of its own at the same time.
+      mkdirSync(brain(process.env.FAKE_BRAIN_OTHER), { recursive: true });
+      writeFileSync(brain(process.env.FAKE_BRAIN_OTHER, 'browser_screenshot.png'), 'PRIVATE SCREENSHOT');
+    }
     console.log(envelope({ response: 'Done. The image is ready.' }));
     break;
   }
@@ -170,9 +223,21 @@ switch (mode) {
       const written = readFileSync(names[i + 1], 'utf8').trim().split(/\s+/);
       const findings = mode === 'narration-deaf' ? [] : said.flatMap((w, j) => (w === written[j] ? []
         : [{ time: `00:${String(j).padStart(2, '0')}`, category: 'wrong_word', heard: w, expected: written[j] || '', certainty: 'sure' }]));
-      files.push({ file: names[i], verdict: findings.length ? 'problems' : 'ok', findings });
+      files.push({ file: names[i], findings, verdict: findings.length ? 'problems' : 'ok' });
     }
     console.log(envelope({ structured_output: { files, unsure: [] } }));
+    break;
+  }
+  case 'kill-parent':
+    // Something outside kills the caller in the middle of a run; this fake then ends by itself.
+    process.kill(process.ppid, 'SIGKILL');
+    setTimeout(() => {}, 500);
+    break;
+  case 'narration-says-ok': {
+    // Reports every recording as "ok" while listing a finding for it.
+    const names = readdirSync('.').sort().filter((_, i) => i % 2 === 0);
+    const finding = { time: '00:02', category: 'wrong_word', heard: 'gray', expected: 'pale', certainty: 'unsure' };
+    console.log(envelope({ structured_output: { files: names.map((file) => ({ file, findings: [finding], verdict: 'ok' })), unsure: [] } }));
     break;
   }
   default:

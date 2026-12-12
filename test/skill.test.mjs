@@ -65,7 +65,7 @@ test('every script, reference and schema the skill mentions exists', () => {
 
 test('every repository path the README mentions exists', () => {
   const readme = read(path.join(ROOT, 'README.md'));
-  for (const [mention] of readme.matchAll(/\b(?:skills\/claumini|examples|test|\.claude-plugin)\/[\w./-]*[\w-]/g)) {
+  for (const [mention] of readme.matchAll(/(?<![\w.-])(?:skills\/claumini|examples|test|\.claude-plugin)\/[\w./-]*[\w-]/g)) {
     assert.ok(existsSync(path.join(ROOT, mention)), `README mentions ${mention}, which does not exist`);
   }
 });
