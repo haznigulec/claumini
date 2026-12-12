@@ -26,10 +26,17 @@
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 // The key comes from the link the server printed (#t=...). The part after # never leaves the browser by itself, and
-// the server never puts the key in what it sends, so only someone who has the link can use the panel.
-const key = (location.hash.match(/[#&]t=([\w-]+)/) || [])[1] || '';
-if (!key) $('#report').innerHTML = '<p class="problem">Open this page with the link the server printed when it started: it ends with #t=…</p>';
-const api = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-panel': key }, body: JSON.stringify(body) })
+// the server never puts the key in what it sends, so only someone who has the link can use the panel. It is read at
+// each request: opening the link in a tab that already shows the page changes only the part after #, without a reload.
+const key = () => (location.hash.match(/[#&]t=([\w-]+)/) || [])[1] || '';
+const showKeyNote = () => {
+  const note = $('#no-key');
+  if (key()) { if (note) note.remove(); }
+  else if (!note) $('#report').insertAdjacentHTML('afterbegin', '<p class="problem" id="no-key">Open this page with the link the server printed when it started: it ends with #t=…</p>');
+};
+showKeyNote();
+window.addEventListener('hashchange', showKeyNote);
+const api = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-panel': key() }, body: JSON.stringify(body) })
   .then(async (r) => { const j = await r.json(); if (!r.ok) throw new Error(j.error); return j; });
 let report = null;
 $('#watch').onclick = async (e) => {

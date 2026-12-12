@@ -88,7 +88,8 @@ test('a finding makes the status "problems", whatever verdict Gemini gave', () =
 test('fails, and prints no result, when ask_gemini.mjs is killed', () => {
   const r = check(['--text', files.text, files.take1], 'kill-parent');
   assert.equal(r.code, 1, r.err);
-  assert.match(r.err, /stopped by SIGKILL/);
+  // Windows has no signals: a killed process simply ends with exit code 1.
+  assert.match(r.err, process.platform === 'win32' ? /exited with code 1/ : /stopped by SIGKILL/);
   assert.equal(r.out, '');
 });
 
