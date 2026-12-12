@@ -27,6 +27,8 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const api = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-panel': '1' }, body: JSON.stringify(body) })
   .then(async (r) => { const j = await r.json(); if (!r.ok) throw new Error(j.error); return j; });
+// Just enough Markdown for Claude's list: headings and bold.
+const md = (t) => esc(t).replace(/^#+ (.*)$/gm, '<b>$1</b>').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
 let report = null;
 $('#watch').onclick = async (e) => {
   e.target.disabled = true; $('#report').innerHTML = '<p class="muted">Gemini is watching…</p>'; $('#tasks').innerHTML = '';
@@ -37,7 +39,7 @@ $('#watch').onclick = async (e) => {
       <button id="plan">Ask Claude for a task list</button></div>`;
     $('#plan').onclick = async (e2) => {
       e2.target.disabled = true; $('#tasks').innerHTML = '<p class="muted">Claude is planning…</p>';
-      try { const t = await api('/api/tasks', { report }); $('#tasks').innerHTML = `<div class="card"><h2>Tasks from Claude</h2><pre>${esc(t.tasks)}</pre></div>`; }
+      try { const t = await api('/api/tasks', { report }); $('#tasks').innerHTML = `<div class="card"><h2>Tasks from Claude</h2><pre>${md(t.tasks)}</pre></div>`; }
       catch (err) { $('#tasks').innerHTML = `<p class="problem">${esc(err.message)}</p>`; }
       e2.target.disabled = false;
     };
