@@ -1,0 +1,10 @@
+{
+  "name": "claumini",
+  "version": "0.1.0",
+  "description": "Hand listening to audio, watching whole videos and image generation to Gemini through Google's Antigravity CLI (agy), on your own subscriptions.",
+  "author": { "name": "haznigulec", "url": "https://github.com/haznigulec" },
+  "homepage": "https://github.com/haznigulec/claumini",
+  "repository": "https://github.com/haznigulec/claumini",
+  "license": "MIT",
+  "keywords": ["gemini", "antigravity", "agy", "audio", "video", "text-to-speech", "media-qa", "image-generation"]
+}

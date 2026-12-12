@@ -1,0 +1,8 @@
+{
+  "name": "claumini",
+  "description": "Claumini: Claude + Gemini, an engineer with eyes and ears.",
+  "owner": { "name": "haznigulec", "url": "https://github.com/haznigulec" },
+  "plugins": [
+    { "name": "claumini", "source": "./" }
+  ]
+}
