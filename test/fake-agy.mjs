@@ -10,7 +10,7 @@
 // result event that carries the envelope. With --output-format json it prints the envelope alone. FAKE_AGY_CWD is the
 // folder it says it runs in (agy may name it its own way), FAKE_AGY_PERMISSION_MODE its permission mode.
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -84,13 +84,21 @@ const signedOut = /not-signed-in|auth-required/.test(mode);
 const imageBytes = () => (process.env.FAKE_IMAGE_BYTES === 'jpeg'
   ? Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('JFIF IMAGEDATA')]) : Buffer.from('IMAGEDATA'));
 const brain = (...parts) => path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', ...parts);
+// A process id for the tests, in FAKE_AGY_PIDFILE. Written whole or not at all (a new file, then renamed): a test that
+// sees the file reads the whole number, never an empty file (a pid of 0 would mean the test's own process).
+function notePid(pid) {
+  const file = process.env.FAKE_AGY_PIDFILE;
+  if (!file) return;
+  writeFileSync(`${file}.${process.pid}.tmp`, String(pid));
+  renameSync(`${file}.${process.pid}.tmp`, file);
+}
 // A helper process that keeps running (and, unless detached, keeps agy's output open); its process id goes to
 // FAKE_AGY_PIDFILE so the tests can check that it was stopped.
 function helper(seconds, detached = false) {
   // A detached one runs outside the run folder, so that Windows can still remove that folder.
   const child = spawn(process.execPath, ['-e', `setTimeout(() => {}, ${seconds * 1000})`],
     { stdio: ['ignore', 'inherit', 'inherit'], detached, ...(detached ? { cwd: os.tmpdir() } : {}) });
-  if (process.env.FAKE_AGY_PIDFILE) writeFileSync(process.env.FAKE_AGY_PIDFILE, String(child.pid));
+  notePid(child.pid);
   return child;
 }
 
@@ -281,7 +289,7 @@ switch (mode) {
       appendFileSync(process.env.FAKE_AGY_TIMES, `${JSON.stringify({ start, end: Date.now() })}\n`);
       process.exit(143);
     }, Number(process.env.FAKE_AGY_STOP_MS || 1000)));
-    if (process.env.FAKE_AGY_PIDFILE) writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
+    notePid(process.pid);
     setInterval(() => {}, 1000);
     break;
   }
@@ -501,7 +509,7 @@ switch (mode) {
   case 'stuck-stderr':
     // Warns on stderr while starting, then hangs without a word on stdout, as agy waiting for a locked keyring does.
     console.error('WARNING: D-Bus: the secret service did not answer; waiting for the keyring to be unlocked');
-    if (process.env.FAKE_AGY_PIDFILE) writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
+    notePid(process.pid);
     setInterval(() => {}, 1000);
     break;
   case 'stream-legacy-tools':
@@ -554,18 +562,18 @@ switch (mode) {
     process.on('SIGTERM', () => {
       process.stdout.write(`${JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conv-123', step_index: 99, state: 'DONE', step_type: 'agent_response', text_delta: 'Second finding: at 00:09 a word is missing.' } })}\n`, () => process.exit(143));
     });
-    if (process.env.FAKE_AGY_PIDFILE) writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
+    notePid(process.pid);
     setInterval(() => {}, 1000);
     break;
   case 'no-start':
     // Prints nothing at all and never exits, as agy stuck while starting would. Its own id goes to FAKE_AGY_PIDFILE.
-    if (process.env.FAKE_AGY_PIDFILE) writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
+    notePid(process.pid);
     setInterval(() => {}, 1000);
     break;
   case 'stuck-stdout':
     // Prints a plain notice on stdout while starting, then hangs: the notice is the best clue to what it waits for.
     console.log('Waiting for MCP server "slow" to connect...');
-    if (process.env.FAKE_AGY_PIDFILE) writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
+    notePid(process.pid);
     setInterval(() => {}, 1000);
     break;
   case 'stream-extra': {

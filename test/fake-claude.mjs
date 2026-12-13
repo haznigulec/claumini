@@ -9,14 +9,18 @@
 // FAKE_CLAUDE_HELPER=beside-token the same next to an auth token in its settings, which makes it report oauth_token with
 // the helper as the key's source; a provider switch in the environment, or FAKE_CLAUDE_PROVIDER for one in its
 // settings, makes it report third_party).
-import { realpathSync, writeFileSync } from 'node:fs';
+import { realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { isBilled } from './billing.mjs';
 
 const args = process.argv.slice(2);
 const mode = process.env.FAKE_CLAUDE_MODE || 'ok';
 const format = args.includes('--output-format') ? args[args.indexOf('--output-format') + 1] : 'text';
 const TASKS = '1. Fix the cut-off intro (00:12)';
-if (process.env.FAKE_CLAUDE_PIDFILE) writeFileSync(process.env.FAKE_CLAUDE_PIDFILE, String(process.pid));
+// Written whole or not at all (a new file, then renamed), so a test never reads an empty one.
+if (process.env.FAKE_CLAUDE_PIDFILE) {
+  writeFileSync(`${process.env.FAKE_CLAUDE_PIDFILE}.tmp`, String(process.pid));
+  renameSync(`${process.env.FAKE_CLAUDE_PIDFILE}.tmp`, process.env.FAKE_CLAUDE_PIDFILE);
+}
 
 // The commands doctor.mjs uses.
 if (args[0] === '--version') {
