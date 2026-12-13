@@ -47,7 +47,10 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]
       try { child.kill(signal); } catch { /* gone */ }
     }
     // Wait for them to tidy up, but not forever.
-    setTimeout(() => process.exit(code), 10000);
+    setTimeout(() => {
+      for (const child of children) { try { child.kill('SIGKILL'); } catch { /* gone */ } }
+      process.exit(code);
+    }, 10000);
   });
 }
 
