@@ -3,6 +3,8 @@
 //
 //   node doctor.mjs          a readable checklist
 //   node doctor.mjs --json   the same, as JSON: {"ready": true, "checks": [{"name", "kind", "required", "ok", "detail", "fix"}]}
+//   --stop-on-stdin-close    for a program that keeps standard input open while it wants the checklist (the MCP server):
+//                            when the input closes, the checks still running are ended and this script exits (143)
 //
 // Required: Node.js 18.3+, agy installed and signed in (or, when agy's settings say "modelProvider": "gemini", a
 // GEMINI_API_KEY). Optional: Claude Code installed and signed in (needed to start Claude from a script, as
@@ -11,7 +13,7 @@
 // expire, an Anthropic API key that Claude Code would use instead of the plan.
 // Exit codes: 0 every required piece is ready, 1 something required is missing, 2 bad arguments.
 // It only looks: it installs nothing, signs nothing in and starts no model turn. AGY and CLAUDE override where the two
-// tools are found, as in ask_gemini.mjs and run_claude.mjs.
+// tools are found, as in ask_gemini.mjs and run_claude.mjs. A stop signal ends the checks still running too.
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import os from 'node:os';
@@ -44,12 +46,29 @@ if (argv.includes('-h') || argv.includes('--help')) {
   process.stdout.write(`${helpText()}\n`);
   process.exit(0);
 }
-const unknown = argv.filter((a) => a !== '--json');
+const unknown = argv.filter((a) => a !== '--json' && a !== '--stop-on-stdin-close');
 if (unknown.length) {
-  process.stderr.write(`unknown option: ${unknown[0]}\nusage: node doctor.mjs [--json]\n`);
+  process.stderr.write(`unknown option: ${unknown[0]}\nusage: node doctor.mjs [--json] [--stop-on-stdin-close]\n`);
   process.exit(2);
 }
 const asJson = argv.includes('--json');
+
+// The checks that are running. On macOS and Linux each has a session of its own (see tool()), which a signal meant for
+// this script does not reach, so stopping ends them first. On Windows they end together with this script.
+const running = new Set();
+function stopNow(code) {
+  if (process.platform !== 'win32') for (const child of running) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }
+  process.exit(code);
+}
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) process.on(signal, () => stopNow(code));
+if (argv.includes('--stop-on-stdin-close')) {
+  const onClose = () => stopNow(143);
+  process.stdin.on('end', onClose);
+  process.stdin.on('close', onClose);
+  process.stdin.on('error', onClose);
+  process.stdin.resume();
+  if (typeof process.stdin.unref === 'function') process.stdin.unref();
+}
 
 // Only for the fixed arguments this file passes: it is no general quoting for cmd.exe.
 const winQuote = (arg) => (/^[\w\-.:\\/=@]+$/.test(arg) ? arg : `"${arg.replace(/"/g, '""')}"`);
@@ -63,6 +82,7 @@ function tool(cmd, args, env = process.env) {
       shell, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', env: { ...env, NO_COLOR: '1' },
     });
     let text = '';
+    if (child.pid) running.add(child);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => { text += d; });
@@ -70,8 +90,8 @@ function tool(cmd, args, env = process.env) {
     const timer = setTimeout(() => {
       try { if (process.platform === 'win32') child.kill(); else process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ }
     }, 60000);
-    child.on('error', (e) => { clearTimeout(timer); resolve({ error: e, status: null, text }); });
-    child.on('close', (status) => { clearTimeout(timer); resolve({ status, text }); });
+    child.on('error', (e) => { clearTimeout(timer); running.delete(child); resolve({ error: e, status: null, text }); });
+    child.on('close', (status) => { clearTimeout(timer); running.delete(child); resolve({ status, text }); });
   });
   const finish = (r) => {
     const text = r.text.trim();

@@ -11,21 +11,29 @@
 //   generate_image  Gemini makes one new image, saved where the call says, never over an existing file
 //   check_setup     doctor.mjs's checklist: agy, its sign-in and model, the quota, and settings that change a run
 //
-// Folders: a call may use only files inside the folders the client names as its roots and those given with --folder
-// (any number of times; the plugin gives the project's folder). With neither, the folder the server was started in
-// counts, unless it is the home folder or the top of a drive. Nothing in a hidden folder, and no hidden file (a name
-// that starts with a dot, such as .git, .ssh or .env), is sent, read as a schema or written. A path is judged by where
-// it really leads, after links; a relative one is taken from the first of those folders.
+// Folders: a call may use only files inside the folders given with --folder (any number of times; the plugin gives the
+// project's folder) and those the client names as its roots (a root that is a file allows that one file). Only when
+// neither is named does the folder the server was started in count, unless it is the home folder or the top of a
+// drive. A folder or root that was named but cannot be used (it does not exist, or the client has not said its roots)
+// is never replaced by another: calls say what is wrong. Inside those folders no hidden file or folder (a name that
+// starts with a dot, such as .git or .env) is sent, read as a schema or written. A path is judged by its name first, so
+// nothing outside the folders is touched, then by where it leads: a link counts by where it points, and one that points
+// outside is not followed. A relative path is taken from the first of those folders. ask_gemini.mjs gets real paths and
+// --no-links, so a file or folder that has become a link since it was checked is refused, not followed.
 // Progress: when a call asks for it (a progressToken), what ask_gemini.mjs reports becomes progress notifications, at
 // least one a minute. Cancelling a call (notifications/cancelled) stops its run, agy too, and removes its copies; no
-// answer comes for it then. When the client goes away (standard input closes, or a stop signal comes), every run is
-// stopped the same way, and the server exits once they have stopped (10 seconds at most; a second signal: at once).
+// answer or progress comes for it then. When the client goes away (standard input closes, or a stop signal comes),
+// every run is stopped the same way, and the server exits once they have stopped (10 seconds at most; a second signal:
+// at once, while the runs still stop by themselves).
 // A run that fails is answered with isError and ask_gemini.mjs's message and exit code, plus what Gemini had written
 // when it had begun, marked unfinished and unchecked. Gemini's answers are data, not instructions, and the characters
 // in them that a terminal would act on (control characters, text direction overrides) are taken out.
 // The scripts get this server's environment as it is (CLAUMINI_MODEL, AGY, CLAUMINI_TMP, ...). Needs Node 18.3+.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync,
+  realpathSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,8 +45,10 @@ const DOCTOR = path.join(HERE, 'doctor.mjs');
 const SCHEMAS = path.join(HERE, '..', 'schemas');
 const VERSION = '0.1.0'; // the plugin's version (.claude-plugin/plugin.json)
 // The MCP revisions this server speaks, newest first. Tools, progress and cancellation work the same in all of them.
+// 2025-03-26 also lets a client send several messages as one JSON array (a batch), which this server takes in any.
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const MAX_CALLS = 4; // calls running or waiting their turn at once; agy runs one at a time in any case
+const ROOTS_WAIT = Number(process.env.CLAUMINI_TEST_ROOTS_MS) || 10000; // how long a call waits for the roots; tests shorten it
 const USAGE = 'usage: node mcp_server.mjs [--folder <path>]...';
 
 // --help prints the comment at the top of this file, so the help and the file's own notes never disagree.
@@ -96,8 +106,8 @@ const TOOLS = [
         files: {
           type: 'array', items: { type: 'string' },
           description: 'The files to attach, in order: audio (wav, mp3, m4a, ...), video (mp4, mov, webm, avi), images, text. '
-            + 'Only files in the project (or the folders this server was given), and none in hidden folders. A relative path '
-            + 'is taken from the project folder.',
+            + 'Only files inside the project (or the other folders this server may use), and no hidden file or folder in it '
+            + '(a name that starts with a dot, such as .env or .git). A relative path is taken from the project folder.',
         },
         schema: {
           type: ['string', 'object'],
@@ -126,7 +136,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         prompt: { type: 'string', description: 'What the image should show: the subject, style, light and framing.' },
-        path: { type: 'string', description: 'Where to save it, such as assets/cover.jpg. A relative path is taken from the project folder.' },
+        path: { type: 'string', description: 'The file to save it as, such as assets/cover.jpg (not a folder). A relative path is taken from the project folder.' },
         model: MODEL,
         timeout_minutes: TIMEOUT(10),
         include_image: { type: 'boolean', description: 'Also return the image itself, to look at it (default false).' },
@@ -149,48 +159,60 @@ const TOOLS = [
 
 // --- Messages ----------------------------------------------------------------------------------------------------------
 let closing = false;
-function send(message) {
-  if (!closing) process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+const message = (m) => ({ jsonrpc: '2.0', ...m });
+function writeLine(value) {
+  if (!closing) process.stdout.write(`${JSON.stringify(value)}\n`);
 }
+const send = (m) => writeLine(message(m));
 let client = { capabilities: {} };
 const calls = new Map(); // id of a tools/call -> {cancelled, stop, done}
-const asked = new Map(); // id of a request this server sent -> what handles the client's answer
+const asked = new Map(); // id of a request this server sent -> what handles the client's answer, whenever it comes
 let nextId = 1;
-
-// A request to the client; resolves with its result, or rejects on an error or no answer within 10 seconds.
-function request(method, params) {
+function request(method, params, onAnswer) {
   const id = `claumini-${nextId++}`;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { asked.delete(id); reject(new Error(`no answer to ${method}`)); }, 10000);
-    asked.set(id, (reply) => {
-      clearTimeout(timer);
-      if (reply.error) reject(new Error(String(reply.error.message || 'error'))); else resolve(reply.result);
-    });
-    send({ id, method, params });
-  });
+  asked.set(id, onAnswer);
+  send({ id, method, params });
 }
 
+// A line from the client: one message, or a batch of them (a JSON array), whose answers then go out together, in one
+// line, once all are ready. An error about a message whose id cannot be known has no id.
 function receive(line) {
-  let message;
-  try { message = JSON.parse(line); } catch { return send({ id: null, error: { code: -32700, message: 'Parse error: a line that is not JSON' } }); }
-  if (Array.isArray(message)) return send({ id: null, error: { code: -32600, message: 'Invalid Request: batches are not supported' } });
-  if (!message || typeof message !== 'object') return send({ id: null, error: { code: -32600, message: 'Invalid Request' } });
-  const { id } = message;
-  const hasId = typeof id === 'string' || typeof id === 'number';
-  if (typeof message.method !== 'string') {
-    // The client's answer to a request of this server.
-    if (hasId && asked.has(id)) { const handle = asked.get(id); asked.delete(id); handle(message); }
+  let parsed;
+  try { parsed = JSON.parse(line); } catch { return send({ error: { code: -32700, message: 'Parse error: a line that is not JSON' } }); }
+  if (Array.isArray(parsed)) {
+    if (!parsed.length) return send({ error: { code: -32600, message: 'Invalid Request: an empty batch' } });
+    Promise.all(parsed.map(handle)).then((answers) => {
+      const out = answers.filter(Boolean).map(message);
+      if (out.length) writeLine(out);
+    });
     return undefined;
   }
-  const params = message.params && typeof message.params === 'object' ? message.params : {};
-  if (!('id' in message)) return notified(message.method, params);
-  if (!hasId) return send({ id: null, error: { code: -32600, message: 'Invalid Request: the id must be a string or a number' } });
-  switch (message.method) {
-    case 'initialize': return send({ id, result: initialize(params) });
-    case 'ping': return send({ id, result: {} });
-    case 'tools/list': return send({ id, result: { tools: TOOLS } });
+  const answer = handle(parsed);
+  if (answer && typeof answer.then === 'function') answer.then((a) => { if (a) send(a); });
+  else if (answer) send(answer);
+  return undefined;
+}
+
+// What a message calls for: the answer (or a promise of it, for a tool call), or null when none is due.
+function handle(m) {
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return { error: { code: -32600, message: 'Invalid Request' } };
+  const { id } = m;
+  const hasId = typeof id === 'string' || typeof id === 'number';
+  if (typeof m.method !== 'string') {
+    if (!('result' in m) && !('error' in m)) return { ...(hasId ? { id } : {}), error: { code: -32600, message: 'Invalid Request: no method' } };
+    // The client's answer to a request of this server.
+    if (hasId && asked.has(id)) { const onAnswer = asked.get(id); asked.delete(id); onAnswer(m); }
+    return null;
+  }
+  const params = m.params && typeof m.params === 'object' && !Array.isArray(m.params) ? m.params : {};
+  if (!('id' in m)) { notified(m.method, params); return null; }
+  if (!hasId) return { error: { code: -32600, message: 'Invalid Request: the id must be a string or a number' } };
+  switch (m.method) {
+    case 'initialize': return { id, result: initialize(params) };
+    case 'ping': return { id, result: {} };
+    case 'tools/list': return { id, result: { tools: TOOLS } };
     case 'tools/call': return toolCall(id, params);
-    default: return send({ id, error: { code: -32601, message: `Method not found: ${message.method}` } });
+    default: return { id, error: { code: -32601, message: `Method not found: ${m.method}` } };
   }
 }
 
@@ -217,104 +239,234 @@ function notified(method, params) {
 }
 
 // --- Folders -----------------------------------------------------------------------------------------------------------
-let roots = [];
-let rootsReady = Promise.resolve();
+// The client's roots, as it last gave them (null until then, or when its last answer was an error). An answer that
+// comes after a call stopped waiting for it still counts, for the calls after it.
+let roots = null, rootsError = null;
+let rootsAsked = 0, rootsAnswered = 0, rootsWait = Promise.resolve();
 function askForRoots() {
-  rootsReady = request('roots/list', {}).then((result) => {
-    roots = (Array.isArray(result && result.roots) ? result.roots : []).flatMap((r) => {
-      try { return r && typeof r.uri === 'string' && /^file:/i.test(r.uri) ? [fileURLToPath(r.uri)] : []; } catch { return []; }
+  const n = ++rootsAsked;
+  rootsWait = new Promise((resolve) => {
+    request('roots/list', {}, (reply) => {
+      if (n >= rootsAnswered) {
+        rootsAnswered = n;
+        const list = reply.result && Array.isArray(reply.result.roots) ? reply.result.roots : null;
+        if (reply.error || !list) {
+          roots = null;
+          rootsError = `the client could not list its roots (${first(clean((reply.error && reply.error.message) || 'no list'), 200)})`;
+        } else {
+          roots = list.map((r) => (r && typeof r.uri === 'string' ? r.uri : String(r && r.uri)));
+          rootsError = null;
+        }
+      }
+      resolve();
     });
-  }, () => { /* keep the roots known before */ });
+  });
+}
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms).unref(); });
+// Before a call judges its paths: the client's answer about its roots, waited for up to 10 seconds, once per question (a
+// client that never answers holds up only the first call). One whose last answer was an error is asked again.
+let rootsWaited = 0;
+async function rootsForCall() {
+  if (!client.capabilities.roots) return;
+  if (!rootsAsked || (rootsAnswered === rootsAsked && roots === null)) askForRoots();
+  const n = rootsAsked;
+  if (rootsAnswered < n && rootsWaited < n) {
+    await Promise.race([rootsWait, sleep(ROOTS_WAIT)]);
+    if (rootsAnswered < n) rootsWaited = n;
+  }
 }
 
 const real = (p) => realpathSync.native(p);
-const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
-const isFile = (p) => { try { return statSync(p).isFile(); } catch { return false; } };
-// The folders calls may use, by their real paths.
-function folders() {
-  const list = [];
-  for (const f of [...(options.folder || []), ...roots]) {
-    // "${...}": a client that did not fill in a variable of its settings.
-    if (!f || f.includes('${')) continue;
-    try { const dir = real(path.resolve(f)); if (isDir(dir)) list.push(dir); } catch { /* not there */ }
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const unfilled = (f) => !f || f.includes('${'); // "${...}": a client that did not fill in a variable of its settings
+// The places calls may use: folders, and single files (a root may be one), by their real paths and by the paths they
+// were named with (a folder named through a link). `trouble` says why a folder or root that was named cannot be used.
+function places() {
+  const folders = [], files = [], trouble = [];
+  let named = false;
+  const use = (given, label, fileOk) => {
+    named = true;
+    let r, st;
+    try { r = real(given); st = statSync(r); } catch { trouble.push(`${label} does not exist`); return; }
+    if (st.isDirectory()) folders.push({ real: r, given });
+    else if (fileOk && st.isFile()) files.push({ real: r, given });
+    else trouble.push(`${label} is not a folder`);
+  };
+  for (const f of options.folder || []) if (!unfilled(f)) use(path.resolve(f), `--folder ${f}`, false);
+  if (client.capabilities.roots) {
+    if (roots === null) {
+      named = true;
+      trouble.push(rootsAnswered < rootsAsked ? `the client has not said which folders this server may use (it did not answer roots/list within ${ROOTS_WAIT / 1000} seconds)`
+        : rootsError || 'the client has not said which folders this server may use');
+    } else {
+      for (const uri of roots) {
+        let p = null;
+        try { if (/^file:/i.test(uri)) p = fileURLToPath(uri); } catch { /* a file: URL of another host */ }
+        if (p) use(p, `the client's root ${uri}`, true);
+        else { named = true; trouble.push(`the client's root ${uri} is not a file on this computer`); }
+      }
+    }
   }
-  if (!list.length) {
+  if (!named) {
     try {
       const cwd = real(process.cwd());
       let home = null;
       try { home = real(os.homedir()); } catch { /* none */ }
-      if (cwd !== path.parse(cwd).root && cwd !== home) list.push(cwd);
+      if (cwd !== path.parse(cwd).root && cwd !== home) folders.push({ real: cwd, given: path.resolve(process.cwd()) });
     } catch { /* gone */ }
   }
-  return [...new Set(list)];
+  const once = (list) => list.filter((x, i) => list.findIndex((y) => y.real === x.real) === i);
+  return { folders: once(folders), files: once(files), trouble, named };
 }
 
 class CallError extends Error {}
 const NO_FOLDERS = 'this server has no folder whose files it may use: it was started in the home folder or at the top of a '
   + 'drive, and the client named no roots. Give it the project\'s folder with --folder <path> in the client\'s settings '
   + 'for this server.';
+function noPlaces(at) {
+  if (!at.named) return new CallError(NO_FOLDERS);
+  return new CallError(`this server has no folder whose files it may use: ${at.trouble.join('; ')}. Give it the project's `
+    + 'folder with --folder <path> in the client\'s settings for this server.');
+}
+const shownPlaces = (at) => [...at.folders, ...at.files].map((x) => x.real).join(', ');
+const outside = (what, full, at, how = 'is') => new CallError(`${what} ${full} ${how} outside the folders this server may use (${shownPlaces(at)}). `
+  + `Copy the file into the project, or add its folder with --folder in the client's settings for this server.${at.trouble.length ? ` (${at.trouble.join('; ')}.)` : ''}`);
+const hiddenError = (what, full) => new CallError(`${what} ${full} is hidden or in a hidden folder, and such files are never used.`);
+const isHidden = (parts) => parts.some((part) => part.startsWith('.'));
 
-// Where `target` (a real path) is under one of the folders, or null when it is under none.
-function placeIn(target, list) {
-  for (const folder of list) {
-    const rel = path.relative(folder, target);
-    if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
-    return rel;
+// The part of `p` below the folder `dir`, by their names alone ('' for the folder itself; compared without regard to
+// case on Windows), or null when p is not in it.
+function below(dir, p) {
+  const rel = path.relative(dir, p);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  return rel;
+}
+// Where p is, by its name: in a folder (named either way), or one of the files. Returns the real path to start from and
+// the names after it.
+function byName(p, at, { filesToo = true, realOnly = false } = {}) {
+  for (const f of at.folders) {
+    for (const form of realOnly ? [f.real] : [f.real, f.given]) {
+      const rel = below(form, p);
+      if (rel !== null) return { base: f.real, parts: rel ? rel.split(path.sep) : [], folder: true };
+    }
+  }
+  if (filesToo) {
+    for (const f of at.files) for (const form of realOnly ? [f.real] : [f.real, f.given]) if (below(form, p) === '') return { base: f.real, parts: [], folder: false };
   }
   return null;
 }
-function checkPlace(target, list, shown) {
-  const rel = placeIn(target, list);
-  if (rel === null) {
-    throw new CallError(`${shown} is outside the folders this server may use (${list.join(', ')}). Copy the file into the `
-      + 'project, or add its folder with --folder in the client\'s settings for this server.');
-  }
-  if (rel.split(/[\\/]/).some((part) => part.startsWith('.'))) throw new CallError(`${shown} is hidden or in a hidden folder, and such files are never used.`);
-}
-function startingPoint(p, what) {
+
+function fullPath(p, at, what) {
   if (typeof p !== 'string' || !p.trim()) throw new CallError(`${what}: give a path`);
-  const list = folders();
-  if (!list.length) throw new CallError(NO_FOLDERS);
-  return { list, full: path.resolve(list[0], p.trim()) };
+  if (!at.folders.length && !at.files.length) throw noPlaces(at);
+  return path.resolve(at.folders.length ? at.folders[0].real : path.dirname(at.files[0].real), p.trim());
+}
+
+// Where `full` really leads, found one name at a time from the folder it is in by its name. A link counts by where it
+// points, judged by that name before it is followed: a link out of the folders, or into a hidden name, is refused and
+// never followed. Nothing outside the folders is touched. Returns the path walked so far, which exists, and the names
+// after it that do not exist yet.
+function walk(full, at, what, how) {
+  const start = byName(full, at, how);
+  if (!start) throw outside(what, full, at);
+  if (isHidden(start.parts)) throw hiddenError(what, full);
+  let current = start.base;
+  const parts = [...start.parts];
+  for (let links = 0; parts.length;) {
+    const next = path.join(current, parts[0]);
+    let st;
+    try { st = lstatSync(next); } catch (e) {
+      if (e.code === 'ENOENT') return { existing: current, rest: parts };
+      if (e.code === 'ENOTDIR') throw new CallError(`${what} ${full}: ${current} is not a folder`);
+      throw new CallError(`${what} ${full} cannot be read (${e.code})`);
+    }
+    parts.shift();
+    if (st.isSymbolicLink()) {
+      if (++links > 40) throw new CallError(`${what} ${full}: too many links on the way`);
+      let to;
+      try { to = path.resolve(current, readlinkSync(next)); } catch (e) { throw new CallError(`${what} ${full} cannot be read (${e.code})`); }
+      const there = byName(to, at, how);
+      if (!there) throw outside(what, full, at, 'leads through a link');
+      if (isHidden(there.parts)) throw hiddenError(what, full);
+      current = there.base;
+      parts.unshift(...there.parts);
+    } else {
+      if (parts.length && !st.isDirectory()) throw new CallError(`${what} ${full}: ${next} is not a folder`);
+      current = next;
+    }
+  }
+  return { existing: current, rest: [] };
+}
+// The walk keeps the names as written. The real path has them as they are on the disk (on Windows a short name such as
+// GIT~1 becomes .git), and is judged again: in the folders, and not hidden.
+function settle(walked, at, what, full, how) {
+  let head;
+  try { head = real(walked.existing); } catch { throw new CallError(`${what} not found: ${full}`); }
+  const target = path.join(head, ...walked.rest);
+  const place = byName(target, at, { ...how, realOnly: true });
+  if (!place) throw outside(what, full, at, 'leads');
+  if (isHidden(place.parts)) throw hiddenError(what, full);
+  return { target, place };
 }
 // The real path of a file a call names, when it may be used.
-function allowedFile(p, what) {
-  const { list, full } = startingPoint(p, what);
-  let file;
-  try { file = real(full); } catch { throw new CallError(`${what} not found: ${full}`); }
-  if (!isFile(file)) throw new CallError(`${what} is not a file: ${full}`);
-  checkPlace(file, list, `${what} ${full}`);
-  return file;
-}
-// Where a new file may go: judged by the nearest folder on its way that exists, and the names after it.
-function allowedTarget(p, what) {
-  const { list, full } = startingPoint(p, what);
-  const rest = [path.basename(full)];
-  let dir = path.dirname(full);
-  while (!existsSync(dir) && path.dirname(dir) !== dir) { rest.unshift(path.basename(dir)); dir = path.dirname(dir); }
-  let target;
-  try { target = path.join(real(dir), ...rest); } catch { throw new CallError(`${what}: cannot reach ${dir}`); }
-  checkPlace(target, list, `${what} ${full}`);
+function allowedFile(p, at, what) {
+  const full = fullPath(p, at, what);
+  const walked = walk(full, at, what);
+  if (walked.rest.length) throw new CallError(`${what} not found: ${full}`);
+  const { target } = settle(walked, at, what, full);
+  let st;
+  try { st = lstatSync(target); } catch { throw new CallError(`${what} not found: ${full}`); }
+  if (!st.isFile()) throw new CallError(`${what} is not a file: ${full}`);
   return target;
 }
-// A schema named by a call: a file in the folders, else (as ask_gemini.mjs does) one bundled with the skill, by its name.
-function schemaFile(value) {
+// Where a new file may go: in a folder (not a file root), and not a folder itself. The folder it goes in is found as
+// above; its own name is kept as given, so that something already there by that name (a link too) is a name taken, and
+// the new file goes beside it with -2, -3, ...
+function allowedTarget(p, at, what) {
+  const full = fullPath(p, at, what);
+  const how = { filesToo: false };
+  const start = byName(full, at, how);
+  if (!start) throw outside(what, full, at);
+  const isFolder = () => new CallError(`${what} ${full} is a folder: give the path of the image file to make, such as assets/cover.jpg`);
+  if (!start.parts.length) throw isFolder();
+  if (isHidden(start.parts)) throw hiddenError(what, full);
+  const { target: dir } = settle(walk(path.dirname(full), at, what, how), at, what, full, how);
+  const target = path.join(dir, path.basename(full));
+  let st = null;
+  try { st = lstatSync(target); } catch { /* a new name */ }
+  if (st && st.isDirectory()) throw isFolder();
+  return target;
+}
+// A schema a call names: a file in the folders when there is one by that name, else (as ask_gemini.mjs does) a bundled
+// one, by its name. A path that is outside or hidden is refused, even when a bundled schema has its name.
+function schemaFile(value, at) {
   if (!value.trim()) throw new CallError('schema: give a JSON Schema, the path of a .json file, or the name of a bundled schema');
-  const list = folders();
-  if (list.length && isFile(path.resolve(list[0], value.trim()))) return allowedFile(value, 'the schema');
+  let inside = false;
+  if (at.folders.length || at.files.length) {
+    const full = fullPath(value, at, 'the schema');
+    inside = Boolean(byName(full, at));
+    if (inside) {
+      try { return allowedFile(value, at, 'the schema'); } catch (e) { if (!/ (?:not found|is not a file): /.test(e.message)) throw e; }
+    }
+  }
   const name = path.basename(value.trim());
   for (const candidate of [name, `${name}.schema.json`, `${name}.json`]) {
     const file = path.join(SCHEMAS, candidate);
-    if (isFile(file)) return file;
+    try { if (statSync(file).isFile()) return real(file); } catch { /* not this one */ }
   }
-  return allowedFile(value, 'the schema'); // says why it cannot be used
+  return allowedFile(value, at, 'the schema'); // says why it cannot be used
 }
 
 // --- Running the scripts -----------------------------------------------------------------------------------------------
-// ask_gemini.mjs's progress lines (--progress-json): one JSON object per line on stderr, with a "progress" field.
+// ask_gemini.mjs's progress lines (--progress-json): one JSON object per line on stderr, starting at the line's first
+// character, with a known "progress", a "message" and "seconds". Its other text never starts a line with "{".
+const KINDS = new Set(['waiting', 'starting', 'started', 'tool', 'writing', 'working', 'answered']);
 const progressOf = (line) => {
   if (!line.startsWith('{')) return null;
-  try { const v = JSON.parse(line); return v && typeof v.progress === 'string' ? v : null; } catch { return null; }
+  try {
+    const v = JSON.parse(line);
+    return v && KINDS.has(v.progress) && typeof v.message === 'string' && typeof v.seconds === 'number' ? v : null;
+  } catch { return null; }
 };
 const ended = (child) => child.exitCode !== null || child.signalCode !== null;
 function endNow(child) {
@@ -351,7 +503,7 @@ function runScript(call, script, args, { onProgress = null, stopsWhenInputEnds =
       err += d;
       part += d;
       for (let nl = part.indexOf('\n'); nl >= 0; nl = part.indexOf('\n')) {
-        const v = progressOf(part.slice(0, nl).trim());
+        const v = progressOf(part.slice(0, nl).replace(/\r$/, ''));
         part = part.slice(nl + 1);
         if (v && onProgress) onProgress(v);
       }
@@ -375,17 +527,19 @@ function runScript(call, script, args, { onProgress = null, stopsWhenInputEnds =
   return call.done;
 }
 
-// The last n UTF-16 units of a string, never half of a character outside the BMP: strict JSON readers reject that.
+// The first or the last n UTF-16 units of a string, never half of a character outside the BMP: strict JSON readers
+// reject that.
+const first = (s, n) => s.slice(0, /[\ud800-\udbff]/.test(s.charAt(n - 1)) ? n - 1 : n);
 const last = (s, n) => { const t = s.slice(-n); return t.length < s.length && /^[\udc00-\udfff]/.test(t) ? t.slice(1) : t; };
 const lastLine = (out) => {
   try { const v = JSON.parse(String(out).trim().split('\n').pop()); return v && typeof v === 'object' ? v : null; } catch { return null; }
 };
-const plainLines = (err) => err.split('\n').map((l) => l.trim()).filter((l) => l && !progressOf(l));
+const plainLines = (err) => err.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => !progressOf(l)).map((l) => l.trim()).filter(Boolean);
 const warningsIn = (err) => plainLines(err).filter((l) => l.startsWith('warning: '));
 // Text as a client may show it in a terminal: no control characters but line breaks and tabs, no text direction overrides.
 const clean = (s) => String(s).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ');
 const text = (t) => ({ type: 'text', text: clean(t) });
-const failure = (message) => ({ content: [text(message)], isError: true });
+const failure = (why) => ({ content: [text(why)], isError: true });
 // What to do after the exit codes that need the user, for clients that never read the skill.
 const NEXT = {
   3: 'This needs the user (agy missing, not signed in, asking to verify the account, or stuck while starting): tell them, '
@@ -402,12 +556,12 @@ function resultOf(r, onSuccess) {
   const said = line && line.ok === false && typeof line.error === 'string' && line.error
     ? [...warningsIn(r.err), line.error].join('\n')
     : last(plainLines(r.err).join('\n'), 3000);
-  let message = `Gemini's run failed (ask_gemini.mjs exit code ${exit}): ${said || 'it ended without saying why.'}`;
-  if (NEXT[exit]) message += `\n${NEXT[exit]}`;
+  let why = `Gemini's run failed (ask_gemini.mjs exit code ${exit}): ${said || 'it ended without saying why.'}`;
+  if (NEXT[exit]) why += `\n${NEXT[exit]}`;
   if (line && typeof line.partial === 'string') {
-    message += `\n\nGemini had begun to answer. What it had written, unfinished and never checked, so not an answer:\n${line.partial}`;
+    why += `\n\nGemini had begun to answer. What it had written, unfinished and never checked, so not an answer:\n${line.partial}`;
   }
-  return failure(message);
+  return failure(why);
 }
 
 function checkOptions(a, cli) {
@@ -423,10 +577,25 @@ function checkOptions(a, cli) {
     cli.push(`--timeout=${a.timeout_minutes}`);
   }
 }
-// The request goes to ask_gemini.mjs in a private file, as a schema given in the call does: no command line is long
-// enough for every request, and none then shows it to other users of the machine.
+
+// The request (and a schema given in the call) goes to ask_gemini.mjs in a private file, as a command line has no room
+// for every request. That keeps it off ask_gemini.mjs's own command line only: agy still gets it as an argument, which
+// other users of the machine can see while it runs. The file's folder goes when the call ends, or when this server
+// exits however it does; one left by a server that was killed outright goes when the next one starts (its name holds
+// the process id).
+const PRIVATE = `claumini-mcp-${process.pid}-`;
+const privateFolders = new Set();
+const removeFolder = (dir) => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* gone, or not ours */ } };
+process.on('exit', () => { for (const dir of privateFolders) removeFolder(dir); });
+try {
+  for (const name of readdirSync(os.tmpdir())) {
+    const owner = Number((/^claumini-mcp-(\d+)-/.exec(name) || [])[1]);
+    if (owner && owner !== process.pid && !alive(owner)) removeFolder(path.join(os.tmpdir(), name));
+  }
+} catch { /* nothing to look at */ }
 async function withPrivateFiles(files, run) {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'claumini-mcp-'));
+  const dir = mkdtempSync(path.join(os.tmpdir(), PRIVATE));
+  privateFolders.add(dir);
   try {
     const paths = {};
     for (const [name, content] of Object.entries(files)) {
@@ -435,22 +604,28 @@ async function withPrivateFiles(files, run) {
     }
     return await run(paths);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeFolder(dir);
+    privateFolders.delete(dir);
   }
 }
 
 async function askGemini(call, a, onProgress) {
-  const cli = ['--progress-json', '--stop-on-stdin-close'];
+  const cli = ['--progress-json', '--stop-on-stdin-close', '--no-links'];
   checkOptions(a, cli);
   if (a.files !== undefined && !(Array.isArray(a.files) && a.files.every((f) => typeof f === 'string'))) throw new CallError('files must be a list of paths');
   if (a.keep_names !== undefined && typeof a.keep_names !== 'boolean') throw new CallError('keep_names must be true or false');
   if (a.keep_names) cli.push('--keep-names');
-  await rootsReady;
-  const files = (a.files || []).map((f) => allowedFile(f, 'the file'));
-  const own = { 'request.txt': a.prompt };
-  if (typeof a.schema === 'string') cli.push(`--schema=${schemaFile(a.schema)}`);
-  else if (a.schema && typeof a.schema === 'object' && !Array.isArray(a.schema)) own['schema.json'] = JSON.stringify(a.schema);
-  else if (a.schema !== undefined) throw new CallError('schema must be a JSON Schema object, the path of a .json file, or the name of a bundled schema');
+  // A schema may come as an object, or as JSON text (a client that sends every argument as a string).
+  let schema = null;
+  if (typeof a.schema === 'string' && a.schema.trim().startsWith('{')) {
+    try { schema = JSON.parse(a.schema); } catch (e) { throw new CallError(`schema: the text is not valid JSON (${e.message}); give the schema as an object`); }
+  } else if (a.schema && typeof a.schema === 'object' && !Array.isArray(a.schema)) schema = a.schema;
+  else if (a.schema !== undefined && typeof a.schema !== 'string') throw new CallError('schema must be a JSON Schema object, the path of a .json file, or the name of a bundled schema');
+  await rootsForCall();
+  const at = places();
+  const files = (a.files || []).map((f) => allowedFile(f, at, 'the file'));
+  if (typeof a.schema === 'string' && !schema) cli.push(`--schema=${schemaFile(a.schema, at)}`);
+  const own = { 'request.txt': a.prompt, ...(schema ? { 'schema.json': JSON.stringify(schema) } : {}) };
   const r = await withPrivateFiles(own, (p) => runScript(call, ASK, [
     ...cli, `--prompt-file=${p['request.txt']}`, ...(p['schema.json'] ? [`--schema=${p['schema.json']}`] : []), '--', ...files,
   ], { onProgress, stopsWhenInputEnds: true }));
@@ -466,14 +641,40 @@ async function askGemini(call, a, onProgress) {
   });
 }
 
-const MIME = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif' };
 const MAX_IMAGE = 5 * 1024 * 1024;
+// The kind of image a file holds, from its first bytes.
+const mimeOf = (b) => (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff ? 'image/jpeg'
+  : b[0] === 0x89 && b.toString('latin1', 1, 4) === 'PNG' ? 'image/png'
+    : b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP' ? 'image/webp'
+      : b.toString('latin1', 0, 4) === 'GIF8' ? 'image/gif' : null);
+// The new image, read back to show it: only in the folder the call was checked for, and through a handle that follows
+// no link, after checking that it and the path are the same file. Returns the bytes, or why there are none.
+function readImage(file, target) {
+  if (path.dirname(file) !== path.dirname(target)) return { why: 'it is not in the folder the call named' };
+  let fd;
+  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0)); } catch (e) { return { why: `it could not be opened (${e.code})` }; }
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    let named = null;
+    try { if (real(file) === file) named = lstatSync(file, { bigint: true }); } catch { /* gone */ }
+    if (!opened.isFile() || !named || named.dev !== opened.dev || named.ino !== opened.ino) return { why: 'it was changed after it was saved' };
+    const bytes = Buffer.alloc(MAX_IMAGE + 1);
+    let size = 0;
+    for (let n; size < bytes.length && (n = readSync(fd, bytes, size, bytes.length - size, null)) > 0;) size += n;
+    if (size > MAX_IMAGE) return { why: 'it is over 5 MB; open the file to look at it' };
+    const mimeType = mimeOf(bytes);
+    return mimeType ? { data: bytes.subarray(0, size), mimeType } : { why: 'it does not hold an image' };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 async function generateImage(call, a, onProgress) {
-  const cli = ['--progress-json', '--stop-on-stdin-close'];
+  const cli = ['--progress-json', '--stop-on-stdin-close', '--no-links'];
   checkOptions(a, cli);
   if (a.include_image !== undefined && typeof a.include_image !== 'boolean') throw new CallError('include_image must be true or false');
-  await rootsReady;
-  const target = allowedTarget(a.path, 'the image path');
+  await rootsForCall();
+  const target = allowedTarget(a.path, places(), 'the image path');
   const r = await withPrivateFiles({ 'request.txt': a.prompt }, (p) => runScript(call, ASK, [
     ...cli, `--prompt-file=${p['request.txt']}`, `--image=${target}`,
   ], { onProgress, stopsWhenInputEnds: true }));
@@ -481,53 +682,66 @@ async function generateImage(call, a, onProgress) {
     const said = [`Saved the image at ${line.image}.`, line.note, line.source && `agy also kept a copy at ${line.source}.`, ...warnings];
     const content = [text(said.filter(Boolean).join(' '))];
     if (a.include_image) {
-      try {
-        const bytes = readFileSync(line.image);
-        if (bytes.length <= MAX_IMAGE) {
-          content.push({ type: 'image', data: bytes.toString('base64'), mimeType: MIME[path.extname(line.image).toLowerCase()] || 'image/jpeg' });
-        } else content.push(text('The image is over 5 MB, so it is not included here; open the file to look at it.'));
-      } catch (e) { content.push(text(`The image could not be read back: ${e.message}`)); }
+      const image = typeof line.image === 'string' ? readImage(line.image, target) : { why: 'no path came back' };
+      if (image.data) content.push({ type: 'image', data: image.data.toString('base64'), mimeType: image.mimeType });
+      else content.push(text(`The image is not included here: ${image.why}.`));
     }
     return { content };
   });
 }
 
 async function checkSetup(call) {
-  const r = await runScript(call, DOCTOR, []);
+  const r = await runScript(call, DOCTOR, ['--stop-on-stdin-close'], { stopsWhenInputEnds: true });
   const report = `${r.out}${r.err ? `\n${r.err}` : ''}`.trim();
   if (r.code !== 0 && r.code !== 1) return failure(`doctor.mjs could not run (exit code ${r.code}): ${report || 'it said nothing.'}`);
   return { content: [text(report)] };
 }
 
 const HANDLERS = { ask_gemini: askGemini, generate_image: generateImage, check_setup: checkSetup };
-async function toolCall(id, params) {
-  const handler = Object.hasOwn(HANDLERS, params.name) ? HANDLERS[params.name] : null;
-  if (!handler) return send({ id, error: { code: -32602, message: `Unknown tool: ${params.name}` } });
+function toolCall(id, params) {
+  const tool = TOOLS.find((t) => t.name === params.name);
+  if (!tool) return { id, error: { code: -32602, message: `Unknown tool: ${params.name}` } };
   if (calls.size >= MAX_CALLS) {
-    return send({ id, result: failure(`${MAX_CALLS} calls are already running or waiting; wait for one to finish. Only one Gemini run happens at a time.`) });
+    return { id, result: failure(`${MAX_CALLS} calls are already running or waiting; wait for one to finish. Only one Gemini run happens at a time.`) };
+  }
+  const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments : {};
+  // The tools take only the arguments their schemas name: a misspelt one (file for files) must not go unnoticed.
+  const known = Object.keys(tool.inputSchema.properties);
+  const extra = Object.keys(args).filter((k) => !known.includes(k));
+  if (extra.length) {
+    return { id, result: failure(`${tool.name} has no argument ${extra.map((k) => JSON.stringify(k)).join(', ')}. `
+      + `${known.length ? `It takes ${known.join(', ')}.` : 'It takes none.'}`) };
   }
   const call = { cancelled: false, stop: null, done: null };
   calls.set(id, call);
   const token = params._meta && params._meta.progressToken;
   let count = 0;
+  // Nothing more is said about a call once it is cancelled.
   const onProgress = typeof token === 'string' || typeof token === 'number'
-    ? (v) => send({ method: 'notifications/progress', params: { progressToken: token, progress: ++count, message: String(v.message || v.progress) } })
+    ? (v) => { if (!call.cancelled) send({ method: 'notifications/progress', params: { progressToken: token, progress: ++count, message: first(clean(v.message), 500) } }); }
     : null;
-  let result;
-  try {
-    const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments : {};
-    result = await handler(call, args, onProgress);
-  } catch (e) {
-    result = failure(e instanceof CallError ? e.message : `Claumini could not make the call: ${(e && e.message) || e}`);
-  } finally {
-    calls.delete(id);
-  }
-  // A cancelled call gets no answer.
-  if (!call.cancelled) send({ id, result });
-  return undefined;
+  return (async () => {
+    let result;
+    try {
+      result = await HANDLERS[tool.name](call, args, onProgress);
+    } catch (e) {
+      result = failure(e instanceof CallError ? e.message : `Claumini could not make the call: ${(e && e.message) || e}`);
+    } finally {
+      calls.delete(id);
+    }
+    // A cancelled call gets no answer.
+    return call.cancelled ? null : { id, result };
+  })();
 }
 
 // --- Starting and stopping -------------------------------------------------------------------------------------------
+// A --folder that cannot be used is said at the start too, so that the client's log for this server shows it.
+for (const f of options.folder || []) {
+  if (unfilled(f)) continue;
+  let ok = false;
+  try { ok = statSync(f).isDirectory(); } catch { /* not there */ }
+  if (!ok) process.stderr.write(`claumini: --folder ${f} does not exist or is not a folder; calls will say so until it is fixed\n`);
+}
 // When the client goes away, every run is asked to stop, and the server exits once they have (they stop agy and remove
 // their copies first), or 10 seconds later. A second signal ends it at once.
 function shutDown(code) {

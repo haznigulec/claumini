@@ -13,7 +13,7 @@
 //   --timeout <minutes>    the most the whole call may take, waiting for another run included (default 20, or 10 with
 //                          --image; at most 1440, a day); agy itself gets what is left, at least half of it
 //   --keep-names           show Gemini the original file names (made safe) instead of file1, file2, ...
-//   --image <path>         generate one image and save it here
+//   --image <path>         generate one image and save it here (the path of a file, not of a folder)
 //   --progress             say on stderr what Gemini is doing, in short lines for a person (the default when stderr is a
 //                          terminal)
 //   --progress-json        the same for programs: one JSON object per line on stderr, {"progress": <kind>, "message":
@@ -23,12 +23,17 @@
 //                          started (model), tool (with state started or done, tool, input, error), writing (chars),
 //                          working (about once a minute while nothing else is said) or answered. With
 //                          CLAUMINI_AGY_OUTPUT=json only waiting, starting, working and answered come. A progress line
-//                          is a JSON object with a string "progress"; every other stderr line is plain text.
+//                          is a JSON object with a string "progress"; every other stderr line is plain text, which
+//                          never starts with "{" (a line of a message that would, a quote of Gemini's say, is indented).
 //   --quiet                no progress at all. CLAUMINI_PROGRESS=off|text|json sets the same for every run that does
 //                          not say (a flag wins over it).
 //   --stop-on-stdin-close  stop when standard input closes, as on a stop signal: for a program that keeps the input
 //                          open while it wants the answer, on any system (Windows has no stop signals). Standard input
 //                          that is closed from the start (< /dev/null, say) stops the run before agy starts.
+//   --no-links             for a program that checks paths before it passes them (the MCP server does): the files, a
+//                          --schema file and the folder of --image must have no symbolic link on their way, then and
+//                          when they are read or written. One that has become a link since is refused, not followed;
+//                          the files are read through a handle that follows no link.
 //   -h, --help             print this help
 //
 // Every run copies the files into a fresh temporary folder as file1.<ext>, file2.<ext>, ... in the order given, and
@@ -77,18 +82,20 @@
 // CLAUMINI_TMP moves the temp folders (default: a private folder of your own under the system's temporary folder).
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
-  readSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync,
+  closeSync, constants, copyFileSync, createReadStream, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync,
+  mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, utimesSync,
+  writeFileSync,
 } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const EXIT = { ok: 0, failed: 1, usage: 2, signIn: 3, quota: 4, timeout: 5, suspended: 6 };
-const USAGE = `usage: node ask_gemini.mjs (--prompt "..." | --prompt-file <path>) [--schema <path|name>] [--model <id>] [--timeout <minutes>] [--keep-names] [--progress | --progress-json | --quiet] [--stop-on-stdin-close] [files...]
-       node ask_gemini.mjs --image <out.png> (--prompt "..." | --prompt-file <path>) [--model <id>] [--timeout <minutes>] [--progress | --progress-json | --quiet] [--stop-on-stdin-close]`;
+const USAGE = `usage: node ask_gemini.mjs (--prompt "..." | --prompt-file <path>) [--schema <path|name>] [--model <id>] [--timeout <minutes>] [--keep-names] [--progress | --progress-json | --quiet] [--stop-on-stdin-close] [--no-links] [files...]
+       node ask_gemini.mjs --image <out.png> (--prompt "..." | --prompt-file <path>) [--model <id>] [--timeout <minutes>] [--progress | --progress-json | --quiet] [--stop-on-stdin-close] [--no-links]`;
 const AGY = process.env.AGY || 'agy';
 // A folder per user: on Linux the temporary folder is shared, and another user's folder must not block or touch ours.
 const BASE = process.env.CLAUMINI_TMP
@@ -110,7 +117,12 @@ class Stop extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
 const stop = (code, message) => { throw new Stop(code, message); };
-const warn = (message) => process.stderr.write(`warning: ${message}\n`);
+// Progress goes to stderr (see progress()): mode is off, text or json. With --progress-json a program reads stderr a line
+// at a time and takes a line that is a JSON object for progress, so no other line there starts with "{": a line of a
+// message that would (one that quotes agy or Gemini, say) is indented.
+const progressTo = { mode: 'off', last: 0 };
+const toStderr = (text) => process.stderr.write(`${progressTo.mode === 'json' ? String(text).replace(/(^|\n)\{/g, '$1  {') : text}\n`);
+const warn = (message) => toStderr(`warning: ${message}`);
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 // --help prints the comment at the top of this file, so the help and the file's own notes never disagree.
@@ -131,7 +143,7 @@ function readOptions() {
         prompt: { type: 'string' }, 'prompt-file': { type: 'string' }, schema: { type: 'string' },
         model: { type: 'string' }, timeout: { type: 'string' }, 'keep-names': { type: 'boolean' },
         image: { type: 'string' }, progress: { type: 'boolean' }, 'progress-json': { type: 'boolean' }, quiet: { type: 'boolean' },
-        'stop-on-stdin-close': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+        'stop-on-stdin-close': { type: 'boolean' }, 'no-links': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
       },
     });
   } catch (e) { return stop(EXIT.usage, `${e.message}\n${USAGE}`); }
@@ -158,7 +170,7 @@ process.stdout.on('error', (e) => {
   if (e.code === 'EPIPE' || outputFailed) return;
   outputFailed = true;
   process.exitCode = EXIT.failed;
-  process.stderr.write(`could not write the result to standard output: ${e.message}\n`);
+  toStderr(`could not write the result to standard output: ${e.message}`);
 });
 process.stderr.on('error', () => {});
 // stdout gets one JSON line at most: whichever comes first of the answer, or of what Gemini had written when the run
@@ -226,8 +238,8 @@ function endWith(code, why) {
   ended = true;
   cleanUp();
   const record = partialRecord(code, `stopped by ${why} before Gemini had finished`, active.watch);
-  process.stderr.write(`${printableLines(`Stopped by ${why} before Gemini had finished.${record ? `\n${quoted(record)}` : ''}`
-    + `${why === STDIN_CLOSED ? '\nWith --stop-on-stdin-close, keep standard input open for as long as the answer is wanted.' : ''}`)}\n`);
+  toStderr(printableLines(`Stopped by ${why} before Gemini had finished.${record ? `\n${quoted(record)}` : ''}`
+    + `${why === STDIN_CLOSED ? '\nWith --stop-on-stdin-close, keep standard input open for as long as the answer is wanted.' : ''}`));
   if (record) write(record);
   exitWhenOut(code);
 }
@@ -240,7 +252,7 @@ function exitWhenOut(code) {
   leaving = true;
   const leave = () => {
     if (written && !flushed && !outputFailed && !readerGone) {
-      process.stderr.write('could not write the whole result to standard output: nothing read it after the stop\n');
+      toStderr('could not write the whole result to standard output: nothing read it after the stop');
       process.exit(code || EXIT.failed);
     }
     process.exit(outputFailed && !code ? EXIT.failed : code);
@@ -389,8 +401,7 @@ function looseJson(text) {
 
 // Progress goes to stderr: one JSON object per line with --progress-json, for programs; a short line for a person with
 // --progress, which is on by itself when stderr is a terminal. It is off otherwise, so that a program or an agent that
-// reads the output gets the result and the messages only.
-const progressTo = { mode: 'off', last: 0 };
+// reads the output gets the result and the messages only. (progressTo is set up next to toStderr.)
 const BEAT = Number(process.env.CLAUMINI_TEST_HEARTBEAT_MS) || 60000; // the tests shorten it
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 function say(kind, f) {
@@ -1053,7 +1064,7 @@ async function takeTurn(minutes) {
         + `so this run stopped before spending any quota; try again later. If no other run is going, delete the lock file ${lock}.`);
     }
     if (!told) {
-      process.stderr.write(`waiting for another Gemini run to finish (${who}; lock file ${lock})\n`);
+      toStderr(`waiting for another Gemini run to finish (${who}; lock file ${lock})`);
       progress('waiting', current.holder ? { holder: current.holder.pid } : {});
       told = true;
       beat = now;
@@ -1067,6 +1078,34 @@ async function takeTurn(minutes) {
 }
 
 const safeName = (stem) => stem.normalize('NFC').replace(/[^\p{L}\p{N}._-]+/gu, '_').replace(/^[._]+|[._]+$/g, '') || 'file';
+
+// --no-links: the caller checked these paths, and they must still lead nowhere else when they are used. A file is read
+// through a handle that follows no link, once the handle and the path prove to be the same file: one swapped for a
+// link (or a folder on its way swapped for one) since the check is refused, not followed.
+let noLinks = false;
+const linkFree = (p) => { try { return realpathSync.native(p) === path.resolve(p); } catch { return false; } };
+const lexists = (p) => { try { lstatSync(p); return true; } catch { return false; } };
+const linked = (p) => stop(EXIT.usage, `${p} has a symbolic link on its way, or changed after it was checked, so it is not used (--no-links)`);
+function openNoLinks(file) {
+  let fd;
+  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0)); } catch (e) {
+    if (e.code === 'ELOOP' || e.code === 'EMLINK') linked(file);
+    stop(EXIT.usage, `${file} cannot be read (${e.code})`);
+  }
+  const opened = fstatSync(fd, { bigint: true });
+  let named = null;
+  try { if (linkFree(file)) named = lstatSync(file, { bigint: true }); } catch { /* gone */ }
+  if (!opened.isFile() || !named || named.dev !== opened.dev || named.ino !== opened.ino) { closeSync(fd); linked(file); }
+  return fd;
+}
+async function copyNoLinks(src, dest) {
+  const fd = openNoLinks(src);
+  try {
+    await pipeline(createReadStream(src, { fd, autoClose: false }), createWriteStream(dest, { flags: 'wx' }));
+  } finally {
+    closeSync(fd);
+  }
+}
 
 // Copy the inputs into the run folder (a cheap copy-on-write clone where the file system supports it). The copy does
 // not block this script, so a stop signal is handled at once and the lock stays fresh, however big the files.
@@ -1082,7 +1121,8 @@ async function stage(files, dir, keepNames) {
     let name = `${safe}${ext}`;
     for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${safe}-${n}${ext}`;
     taken.add(name.toLowerCase());
-    await copyFile(src, path.join(dir, name), constants.COPYFILE_FICLONE);
+    if (noLinks) await copyNoLinks(src, path.join(dir, name));
+    else await copyFile(src, path.join(dir, name), constants.COPYFILE_FICLONE);
     staged.push([name, src]);
   }
   return staged;
@@ -1092,6 +1132,7 @@ async function stage(files, dir, keepNames) {
 function checkFiles(files) {
   const missing = files.filter((f) => !existsSync(f) || !statSync(f).isFile());
   if (missing.length) stop(EXIT.usage, `not found or not a file: ${missing.join(', ')}`);
+  if (noLinks) for (const f of files) if (!linkFree(f)) linked(f);
   for (const f of files) {
     const ext = path.extname(f).toLowerCase();
     const name = path.basename(f);
@@ -1109,6 +1150,7 @@ function checkFiles(files) {
 // A schema path that does not exist from here is also looked up, by its file name, in the schemas folder next to this
 // script. So `--schema narration-check` and the skill's own `schemas/...` paths work from the user's project folder.
 const isFile = (p) => { try { return statSync(p).isFile(); } catch { return false; } };
+const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
 function findSchema(value) {
   if (isFile(value)) return path.resolve(value);
   const bundled = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'schemas');
@@ -1116,19 +1158,24 @@ function findSchema(value) {
   for (const candidate of [name, `${name}.schema.json`, `${name}.json`]) {
     const file = path.join(bundled, candidate);
     if (isFile(file)) {
-      process.stderr.write(`using the bundled schema ${file}\n`);
-      return file;
+      toStderr(`using the bundled schema ${file}`);
+      return real(file);
     }
   }
   return path.resolve(value); // reported as not found
 }
 
 // agy accepts only schemas whose root is an object, and loads no $ref or $schema from outside the schema (the standard
-// json-schema.org drafts are built in).
+// json-schema.org drafts are built in). Returns the text checked, which is what agy then gets (see askAboutFiles).
 function checkSchema(file) {
   if (!isFile(file)) stop(EXIT.usage, `schema not found: ${file}`);
+  let text;
+  if (noLinks) {
+    const fd = openNoLinks(file);
+    try { text = readFileSync(fd, 'utf8'); } finally { closeSync(fd); }
+  } else text = readFileSync(file, 'utf8');
   let schema;
-  try { schema = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { stop(EXIT.usage, `schema is not valid JSON: ${file}: ${e.message}`); }
+  try { schema = JSON.parse(text); } catch (e) { stop(EXIT.usage, `schema is not valid JSON: ${file}: ${e.message}`); }
   if (!schema || schema.type !== 'object') stop(EXIT.usage, `agy needs a schema whose root is {"type": "object"}: ${file}`);
   const outside = [];
   const walk = (v) => {
@@ -1141,6 +1188,7 @@ function checkSchema(file) {
   };
   walk(schema);
   if (outside.length) stop(EXIT.usage, `agy loads no $ref or $schema from outside the schema (${outside[0]}); put the definition in the schema's own $defs: ${file}`);
+  return text;
 }
 
 // --- Images -----------------------------------------------------------------------------------------------------------
@@ -1158,10 +1206,11 @@ function imageType(file) {
   return null;
 }
 
-// An image file made since `since` (ms), with its time; null for anything older, or not an image.
+// An image file made since `since` (ms), with its time; null for anything older, not an image, or a link (which could
+// lead to any file, and would then be copied as the image).
 function freshImage(file, since) {
   let st;
-  try { st = statSync(file); } catch { return null; }
+  try { st = lstatSync(file); } catch { return null; }
   if (!st.isFile() || st.mtimeMs < since || !(IMAGE.test(file) || imageType(file))) return null;
   return { file, time: st.mtimeMs };
 }
@@ -1260,9 +1309,58 @@ function checkSetup(model) {
 
 const timeLimit = (minutes) => `${Math.max(1, Math.ceil(minutes * 60))}s`;
 
+// The first free name among stem.ext, stem-2.ext, stem-3.ext, ... A name that is taken by anything, a link that leads
+// nowhere included, is passed over.
+function freeName(stem, ext) {
+  if (!lexists(`${stem}${ext}`)) return `${stem}${ext}`;
+  let n = 2;
+  while (lexists(`${stem}-${n}${ext}`)) n++;
+  return `${stem}-${n}${ext}`;
+}
+// Save the new image under the first free name, making the folders it needs. Returns the path written.
+function saveImage(found, stem, ext) {
+  const target = freeName(stem, ext);
+  mkdirSync(path.dirname(target), { recursive: true });
+  copyFileSync(found, target, constants.COPYFILE_EXCL);
+  return target;
+}
+// The same with --no-links. The script changes into the folder (making the missing ones on the way one at a time, each
+// in the one before) and checks where it is at every step, then writes the file there by its name alone: a folder
+// swapped for a link meanwhile is refused, and the file lands in the very folder that was checked.
+function saveImageNoLinks(found, stem, ext) {
+  let at = path.dirname(stem);
+  const rest = [];
+  while (!lexists(at) && path.dirname(at) !== at) { rest.unshift(path.basename(at)); at = path.dirname(at); }
+  const check = () => { if (realpathSync.native('.') !== at) throw new Error(`${at} has a symbolic link on its way now, or changed after it was checked`); };
+  const back = process.cwd();
+  try {
+    process.chdir(at);
+    check();
+    for (const name of rest) {
+      try { mkdirSync(name); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+      process.chdir(name);
+      at = path.join(at, name);
+      check();
+    }
+    const name = freeName(path.basename(stem), ext);
+    copyFileSync(found, name, constants.COPYFILE_EXCL);
+    return path.join(at, name);
+  } finally {
+    try { process.chdir(back); } catch { /* the folder this ran in is gone */ }
+  }
+}
+
 async function generateImage(values, prompt, model, minutes) {
   const request = `Generate one image: ${prompt}\nDo not run shell commands. When done, reply with the full path of the image file only.`;
   checkLength(request);
+  // The image's name is made from the path given: a folder there would put it beside that folder, as <folder>.jpg.
+  const asked = path.resolve(values.image);
+  if (isDir(asked)) stop(EXIT.usage, `--image names a folder (${asked}): give the path of the image file to make, such as ${path.join(asked, 'cover.jpg')}`);
+  if (noLinks) {
+    let at = path.dirname(asked);
+    while (!lexists(at) && path.dirname(at) !== at) at = path.dirname(at);
+    if (!linkFree(at)) linked(at);
+  }
   checkSetup(model);
   const turn = await takeTurn(minutes);
   const dir = newRunFolder();
@@ -1282,31 +1380,31 @@ async function generateImage(values, prompt, model, minutes) {
     const denied = Array.isArray(env.denied_actions) && env.denied_actions.length
       ? `\nagy refused some of Gemini's actions: ${first(JSON.stringify(env.denied_actions), 400)}` : '';
     const why = ambiguous ? ` Images turned up in ${ambiguous} agy folders during this run, so none was taken; try again when agy is not busy elsewhere.` : '';
-    stop(EXIT.failed, `no new image came back.${why} Gemini replied: ${last(reply, 500) || '(nothing)'}${denied}`);
+    stop(EXIT.failed, `no new image came back.${why} Gemini replied: ${last(reply, 500).replace(/\s+/g, ' ').trim() || '(nothing)'}${denied}`);
   }
   const notes = [];
   const kind = imageType(found) || path.extname(found).toLowerCase().replace('.jpeg', '.jpg');
-  let target = path.resolve(values.image);
-  let ext = path.extname(target);
-  const stem = target.slice(0, target.length - ext.length);
+  let ext = path.extname(asked);
+  const stem = asked.slice(0, asked.length - ext.length);
   if (ext.toLowerCase().replace('.jpeg', '.jpg') !== kind) {
     notes.push(`Gemini made a ${kind.slice(1)} image, so it was saved with that extension.`);
     ext = kind;
-    target = `${stem}${ext}`;
   }
-  if (existsSync(target)) {
-    const taken = path.basename(target);
-    let n = 2;
-    while (existsSync(`${stem}-${n}${ext}`)) n++;
-    target = `${stem}-${n}${ext}`;
-    notes.push(`${taken} already exists, so the new image was saved as ${path.basename(target)}.`);
-  }
-  mkdirSync(path.dirname(target), { recursive: true });
-  copyFileSync(found, target, constants.COPYFILE_EXCL);
   // A picture agy saved in the run folder goes away with that folder, so only a copy kept elsewhere is named. Compare
   // real paths: agy may name the folder without the symbolic links on the way to it (macOS's /tmp is one).
-  const rel = path.relative(real(dir), real(found));
+  const from = path.resolve(found);
+  const rel = path.relative(real(dir), real(from));
   const kept = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  let target;
+  try {
+    target = noLinks ? saveImageNoLinks(from, stem, ext) : saveImage(from, stem, ext);
+  } catch (e) {
+    if (e instanceof Stop) throw e;
+    stop(EXIT.failed, `the image could not be saved at ${stem}${ext}: ${e.message}${kept ? ` agy kept a copy at ${from}.` : ''}`);
+  }
+  if (path.basename(target) !== `${path.basename(stem)}${ext}`) {
+    notes.push(`${path.basename(stem)}${ext} already exists, so the new image was saved as ${path.basename(target)}.`);
+  }
   write({ ok: true, image: target, ...(kept ? { source: found } : {}), ...(notes.length ? { note: notes.join(' ') } : {}), ...r.watch.record() });
 }
 
@@ -1317,10 +1415,17 @@ const tidy = (v) => (typeof v === 'string' ? clip(v, 200) : Array.isArray(v) ? v
 async function askAboutFiles(values, prompt, model, files, minutes) {
   checkFiles(files);
   const schema = values.schema != null ? findSchema(values.schema) : null;
-  if (schema) checkSchema(schema);
+  const schemaText = schema ? checkSchema(schema) : null;
   checkSetup(model);
   const turn = await takeTurn(minutes);
   const dir = newRunFolder();
+  // agy reads the very schema that was checked, from a copy of it beside the run folder (not in it, where Gemini works),
+  // which goes with that folder.
+  const schemaCopy = schema ? `${dir}.schema.json` : null;
+  if (schemaCopy) {
+    writeFileSync(schemaCopy, schemaText, { mode: 0o600 });
+    active.cleanups.push(() => removeFolder(schemaCopy));
+  }
   const staged = await stage(files, dir, values['keep-names']);
   active.question = { files: Object.fromEntries(staged), schema: Boolean(schema) };
   const names = staged.map(([name]) => name);
@@ -1334,7 +1439,7 @@ async function askAboutFiles(values, prompt, model, files, minutes) {
     + 'Do not run shell commands and do not create or change files. If you are not sure about something, say so instead of guessing.';
   checkLength(request);
   const args = ['-p', request, '--output-format', FORMAT, '--mode', 'plan', '--sandbox', '--print-timeout', timeLimit(turn.minutes)];
-  if (schema) args.push('--json-schema', schema);
+  if (schemaCopy) args.push('--json-schema', schemaCopy);
   if (model) args.push('--model', model);
   const r = await runAgy(args, dir, turn.minutes, turn.agyStarted);
   await afterStop();
@@ -1370,6 +1475,7 @@ async function main() {
   if (preset && !['off', 'text', 'json'].includes(preset)) warn(`CLAUMINI_PROGRESS should be off, text or json, not ${JSON.stringify(preset)}`);
   progressTo.mode = values['progress-json'] ? 'json' : values.progress ? 'text' : values.quiet ? 'off'
     : ['off', 'text', 'json'].includes(preset) ? preset : process.stderr.isTTY ? 'text' : 'off';
+  noLinks = Boolean(values['no-links']);
   if (values['stop-on-stdin-close']) {
     // The caller keeps standard input open while it wants the answer. Reading it must not keep this script alive.
     const onClose = () => requestStop(143, STDIN_CLOSED);
@@ -1404,7 +1510,7 @@ main().then((code) => {
   active.over = true;
   if (stopped) return; // the stop ends the run (see endWith)
   // A message may quote agy or Gemini: nothing in it may act on the terminal.
-  process.stderr.write(`${printableLines(e instanceof Stop ? e.message : (e && e.stack) || e)}\n`);
+  toStderr(printableLines(e instanceof Stop ? e.message : (e && e.stack) || e));
   process.exitCode = e instanceof Stop ? e.code : EXIT.failed;
   if (stoppedAfterAnswer) exitWhenOut(process.exitCode);
 });

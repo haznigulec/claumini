@@ -1,8 +1,8 @@
 // Tests for skills/claumini/scripts/doctor.mjs with a fake agy and a fake claude:
 //   node --test test/doctor.test.mjs
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -155,6 +155,34 @@ test('treats Claude Code as optional: only scripts that start Claude need its si
   const missing = doctor({ CLAUDE: path.join(work, 'no-such-claude') });
   assert.equal(missing.code, 0);
   assert.equal(missing.check('Claude Code installed').ok, false);
+});
+
+test('ends the checks it started when it is stopped: by its input closing (--stop-on-stdin-close) or by a signal', async () => {
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+  const until = async (check, what) => {
+    for (const end = Date.now() + 15000; !check();) {
+      if (Date.now() > end) assert.fail(`timed out waiting until ${what}`);
+      await new Promise((resolve) => { setTimeout(resolve, 25); });
+    }
+  };
+  const home = path.join(work, 'stop-home');
+  mkdirSync(home, { recursive: true });
+  for (const how of ['input', ...(process.platform === 'win32' ? [] : ['SIGTERM', 'SIGINT'])]) {
+    const pidfile = path.join(work, `login-${how}.pid`);
+    const child = spawn(process.execPath, [DOCTOR, '--json', '--stop-on-stdin-close'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env, AGY: path.join(HERE, 'fake-agy.mjs'), CLAUDE: path.join(HERE, 'fake-claude.mjs'), FAKE_AGY_MODE: 'hang-login',
+        FAKE_AGY_PIDFILE: pidfile, HOME: home, USERPROFILE: home,
+      },
+    });
+    const exited = new Promise((resolve) => { child.on('exit', (code, signal) => resolve({ code, signal })); });
+    await until(() => existsSync(pidfile), 'the sign-in check has started');
+    const agy = Number(readFileSync(pidfile, 'utf8'));
+    if (how === 'input') child.stdin.end(); else child.kill(how);
+    assert.deepEqual(await exited, { code: how === 'SIGINT' ? 130 : 143, signal: null }, how);
+    await until(() => !alive(agy), `the check has stopped (${how})`);
+  }
 });
 
 test('prints its notes for --help and rejects unknown options', () => {

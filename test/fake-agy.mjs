@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Stands in for the Antigravity CLI in the tests. FAKE_AGY_MODE picks what it does; FAKE_AGY_LOG records how it was
-// called (arguments, the real path of its working folder, the files in it, and the names of all the variables it was
-// given), and FAKE_AGY_CALLS gets the arguments of every call, one JSON line each.
+// called (arguments, the real path of its working folder, the files in it, the names of all the variables it was
+// given, and the text of the schema file it was given, if any), and FAKE_AGY_CALLS gets the arguments of every call,
+// one JSON line each. With hang-login, `agy login --status` never ends (its process id goes to FAKE_AGY_PIDFILE).
 // FAKE_AGY_ANSWER (JSON) replaces the structured answer, FAKE_AGY_TEXT the text stream-crash writes before it dies,
 // FAKE_AGY_VERSION the version it reports (default 1.5.30). With FAKE_AGY_IGNORE_TERM, linger ignores SIGTERM.
 // The envelope has the fields agy documents: status in capitals, conversation_id, usage, ...
@@ -10,7 +11,7 @@
 // result event that carries the envelope. With --output-format json it prints the envelope alone. FAKE_AGY_CWD is the
 // folder it says it runs in (agy may name it its own way), FAKE_AGY_PERMISSION_MODE its permission mode.
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,8 +19,12 @@ import { pathToFileURL } from 'node:url';
 const args = process.argv.slice(2);
 const mode = process.env.FAKE_AGY_MODE || 'ok';
 if (process.env.FAKE_AGY_LOG) {
+  let schema;
+  if (args.includes('--json-schema')) {
+    try { schema = readFileSync(args[args.indexOf('--json-schema') + 1], 'utf8'); } catch (e) { schema = `(unreadable: ${e.code})`; }
+  }
   writeFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({
-    cwd: realpathSync.native(process.cwd()), args, files: readdirSync(process.cwd()), keys: Object.keys(process.env).sort(),
+    cwd: realpathSync.native(process.cwd()), args, files: readdirSync(process.cwd()), keys: Object.keys(process.env).sort(), schema,
   }));
 }
 if (process.env.FAKE_AGY_CALLS) appendFileSync(process.env.FAKE_AGY_CALLS, `${JSON.stringify(args)}\n`);
@@ -108,6 +113,11 @@ if (args[0] === '--version') {
   process.exit(0);
 }
 if (args[0] === 'login' && args.includes('--status')) {
+  if (mode === 'hang-login') {
+    notePid(process.pid);
+    setInterval(() => {}, 1000);
+    await new Promise(() => {});
+  }
   console.log(signedOut ? 'Not signed in.' : 'Signed in.');
   process.exit(signedOut ? 1 : 0);
 }
@@ -324,6 +334,14 @@ switch (mode) {
   case 'image-none':
     answer({ response: `I could not make it. See ${process.env.FAKE_IMAGE_OLD}.` }, { tools: false });
     break;
+  case 'image-link': {
+    // Leaves a symbolic link where the picture would be, to FAKE_IMAGE_SECRET (a file that is no picture of this run),
+    // and replies with its path.
+    const file = path.join(process.env.FAKE_IMAGE_DIR, 'generated image.png');
+    symlinkSync(process.env.FAKE_IMAGE_SECRET, file);
+    answer({ response: file }, { tools: false });
+    break;
+  }
   case 'image-in-cwd': {
     // FAKE_IMAGE_REPLY=path: replies with the picture's full path, by the folder's real path (no symbolic links).
     begin({ tools: false });
