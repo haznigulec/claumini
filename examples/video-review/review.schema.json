@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "required": ["summary", "moments"],
+  "properties": {
+    "summary": { "type": "string", "description": "Two sentences about the whole video." },
+    "moments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["time", "what"],
+        "properties": {
+          "time": { "type": "string", "description": "When it happens, mm:ss." },
+          "what": { "type": "string", "description": "What happens." },
+          "problem": { "type": "string", "description": "What looks wrong or confusing, if anything." }
+        }
+      }
+    }
+  }
+}

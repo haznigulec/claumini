@@ -1,0 +1,32 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    # The tests take about a minute; a run that hangs is stopped instead of holding a runner for hours.
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [18, 24]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+      # The audio checks need ffmpeg. Install it on Linux and make its tests count there; elsewhere they are skipped.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
+      # The tests use a fake agy and a fake claude, so no account or network is needed.
+      - run: npm test
+        env:
+          REQUIRE_FFMPEG: ${{ runner.os == 'Linux' && '1' || '' }}

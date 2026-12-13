@@ -1,0 +1,42 @@
+{
+  "type": "object",
+  "required": ["files", "unsure"],
+  "properties": {
+    "files": {
+      "type": "array",
+      "description": "One entry per attached file, in the order attached.",
+      "items": {
+        "type": "object",
+        "required": ["file", "findings", "summary", "verdict"],
+        "properties": {
+          "file": { "type": "string", "description": "The attached file name, for example file1.mp4." },
+          "findings": {
+            "type": "array",
+            "description": "Everything you noticed, including things outside the question.",
+            "items": {
+              "type": "object",
+              "required": ["time", "topic", "what", "certainty"],
+              "properties": {
+                "time": { "type": "string", "description": "mm:ss for audio and video; empty for images and text." },
+                "topic": { "type": "string", "description": "A short tag to route the finding, such as speech, audio, visual, text, timing." },
+                "what": { "type": "string", "description": "What is wrong, specifically enough to fix." },
+                "certainty": { "type": "string", "enum": ["sure", "unsure"] }
+              }
+            }
+          },
+          "summary": { "type": "string", "description": "One or two sentences about the file." },
+          "verdict": {
+            "type": "string",
+            "enum": ["ok", "problems", "could_not_check"],
+            "description": "Decide this last, after the findings: ok only if you went through the whole file and found nothing wrong."
+          }
+        }
+      }
+    },
+    "unsure": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Anything you could not judge, and why."
+    }
+  }
+}

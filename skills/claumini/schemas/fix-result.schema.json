@@ -1,0 +1,31 @@
+{
+  "type": "object",
+  "required": ["status", "summary", "files_changed", "checks", "left_for_a_person"],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["fixed", "partly_fixed", "no_change_needed", "blocked"],
+      "description": "fixed only if every problem in the task is fixed and the checks pass. blocked when you could not go on, for example because a needed command was refused or the fix would change content the task said not to touch."
+    },
+    "summary": { "type": "string", "description": "What you changed and why, in two or three sentences." },
+    "files_changed": { "type": "array", "items": { "type": "string" }, "description": "Paths relative to the working folder." },
+    "checks": {
+      "type": "array",
+      "description": "Each check you ran (tests, builds, a render) and whether it passed.",
+      "items": {
+        "type": "object",
+        "required": ["what", "passed"],
+        "properties": {
+          "what": { "type": "string", "description": "The command or check, for example: npm test" },
+          "passed": { "type": "boolean" },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "left_for_a_person": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Anything that still needs a decision or a fix, and every problem from the task you did not fix. Empty when nothing is left."
+    }
+  }
+}

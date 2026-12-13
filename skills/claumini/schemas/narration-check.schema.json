@@ -1,0 +1,45 @@
+{
+  "type": "object",
+  "required": ["files", "unsure"],
+  "properties": {
+    "files": {
+      "type": "array",
+      "description": "One entry per recording, in the order attached. Text files get no entry.",
+      "items": {
+        "type": "object",
+        "required": ["file", "findings", "verdict"],
+        "properties": {
+          "file": { "type": "string", "description": "The recording's attached file name, for example file1.mp3." },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["time", "category", "heard", "expected", "certainty"],
+              "properties": {
+                "time": { "type": "string", "description": "Where it starts in the recording, mm:ss." },
+                "category": {
+                  "type": "string",
+                  "enum": ["wrong_word", "skipped", "added", "mispronounced", "stress_or_intonation", "pause", "cut_off", "noise_or_glitch", "other"]
+                },
+                "heard": { "type": "string", "description": "What the recording says there, word for word." },
+                "expected": { "type": "string", "description": "What the text says there." },
+                "certainty": { "type": "string", "enum": ["sure", "unsure"] },
+                "note": { "type": "string" }
+              }
+            }
+          },
+          "verdict": {
+            "type": "string",
+            "enum": ["ok", "problems", "could_not_check"],
+            "description": "Decide this last, after the findings: ok only if you listened to the whole recording, it matches its text, and there are no findings."
+          }
+        }
+      }
+    },
+    "unsure": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Anything you could not judge, and why."
+    }
+  }
+}
