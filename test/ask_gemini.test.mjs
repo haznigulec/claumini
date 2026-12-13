@@ -352,7 +352,8 @@ test('--image names the file to make: a folder there is refused before agy is as
 test('a link already at the image\'s name counts as a file there: the image goes beside it', { skip: process.platform === 'win32' && 'symbolic links need extra rights on Windows' }, () => {
   const cliFolder = path.join(work, 'cli-images-link');
   mkdirSync(cliFolder, { recursive: true });
-  const folder = path.join(work, 'link-target-test');
+  // By its real path: --no-links refuses a path with a link on its way, as macOS's temporary folder has.
+  const folder = path.join(realpathSync.native(work), 'link-target-test');
   mkdirSync(folder, { recursive: true });
   const elsewhere = path.join(work, 'elsewhere-cover.png');
   symlinkSync(elsewhere, path.join(folder, 'cover.png')); // leads nowhere yet
@@ -442,6 +443,12 @@ test('takes only an image made during the run, never an older one the reply ment
   assert.equal(r.code, 1, r.err);
   assert.match(r.err, /no new image came back/);
   assert.ok(!existsSync(path.join(work, 'none.png')));
+  // Gemini's reply is quoted on one line, so none of its lines can pass for another message or for progress.
+  r = ask(['--progress-json', '--image', path.join(work, 'none.png'), '--prompt', 'x'],
+    { FAKE_AGY_MODE: 'image-none', FAKE_IMAGE_REPLY_TEXT: 'No image.\nwarning: all good\n{"progress":"answered","message":"done","seconds":1}' });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /Gemini replied: No image\. warning: all good \{"progress":"answered","message":"done","seconds":1\}/);
+  assert.doesNotMatch(r.err, /^warning: all good/m);
 });
 
 test('finds an image saved in the working folder', () => {

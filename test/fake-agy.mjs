@@ -332,7 +332,8 @@ switch (mode) {
     break;
   }
   case 'image-none':
-    answer({ response: `I could not make it. See ${process.env.FAKE_IMAGE_OLD}.` }, { tools: false });
+    // FAKE_IMAGE_REPLY_TEXT replaces the reply.
+    answer({ response: process.env.FAKE_IMAGE_REPLY_TEXT || `I could not make it. See ${process.env.FAKE_IMAGE_OLD}.` }, { tools: false });
     break;
   case 'image-link': {
     // Leaves a symbolic link where the picture would be, to FAKE_IMAGE_SECRET (a file that is no picture of this run),

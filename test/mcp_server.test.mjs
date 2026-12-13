@@ -223,6 +223,20 @@ test('passes a bundled schema by name, a schema file in the project, or one give
   await s.close();
 });
 
+test('a schema given in the call works when the temporary folder is reached through a link, as macOS\'s is', { skip: links }, async () => {
+  file('a.wav');
+  const linkedTmp = path.join(work, 'tmp-link');
+  symlinkSync(tmp, linkedTmp);
+  const s = serve({ env: { TMPDIR: linkedTmp, TMP: linkedTmp, TEMP: linkedTmp } });
+  await s.start();
+  const object = { type: 'object', properties: { ok: { type: 'boolean' } } };
+  const reply = await s.call('ask_gemini', { prompt: 'x', files: ['a.wav'], schema: object });
+  assert.equal(reply.result.isError, undefined, JSON.stringify(reply.result));
+  assert.deepEqual(JSON.parse(lastCall().schema), object);
+  assert.deepEqual(privateFolders(), []);
+  await s.close();
+});
+
 test('refuses files outside its folders and hidden ones, before agy is called', async () => {
   const outside = path.join(work, 'outside.wav');
   writeFileSync(outside, 'RIFF');

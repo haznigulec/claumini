@@ -14,7 +14,7 @@
 // Exit codes: 0 every required piece is ready, 1 something required is missing, 2 bad arguments.
 // It only looks: it installs nothing, signs nothing in and starts no model turn. AGY and CLAUDE override where the two
 // tools are found, as in ask_gemini.mjs and run_claude.mjs. A stop signal ends the checks still running too.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -54,10 +54,17 @@ if (unknown.length) {
 const asJson = argv.includes('--json');
 
 // The checks that are running. On macOS and Linux each has a session of its own (see tool()), which a signal meant for
-// this script does not reach, so stopping ends them first. On Windows they end together with this script.
+// this script does not reach; on Windows one started through cmd.exe has agy as a grandchild, which would outlive this
+// script. So stopping ends each check with everything it started, first.
 const running = new Set();
+function endCheck(child) {
+  try {
+    if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    else process.kill(-child.pid, 'SIGKILL');
+  } catch { /* gone */ }
+}
 function stopNow(code) {
-  if (process.platform !== 'win32') for (const child of running) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }
+  for (const child of running) endCheck(child);
   process.exit(code);
 }
 for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) process.on(signal, () => stopNow(code));
@@ -87,9 +94,7 @@ function tool(cmd, args, env = process.env) {
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => { text += d; });
     child.stderr.on('data', (d) => { text += d; });
-    const timer = setTimeout(() => {
-      try { if (process.platform === 'win32') child.kill(); else process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ }
-    }, 60000);
+    const timer = setTimeout(() => endCheck(child), 60000);
     child.on('error', (e) => { clearTimeout(timer); running.delete(child); resolve({ error: e, status: null, text }); });
     child.on('close', (status) => { clearTimeout(timer); running.delete(child); resolve({ status, text }); });
   });

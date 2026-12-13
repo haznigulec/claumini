@@ -594,8 +594,11 @@ try {
   }
 } catch { /* nothing to look at */ }
 async function withPrivateFiles(files, run) {
-  const dir = mkdtempSync(path.join(os.tmpdir(), PRIVATE));
-  privateFolders.add(dir);
+  // By its real path: ask_gemini.mjs gets --no-links, and the temporary folder may be reached through a link (macOS's is).
+  const made = mkdtempSync(path.join(os.tmpdir(), PRIVATE));
+  privateFolders.add(made);
+  let dir = made;
+  try { dir = real(made); } catch { /* used as made */ }
   try {
     const paths = {};
     for (const [name, content] of Object.entries(files)) {
@@ -604,8 +607,8 @@ async function withPrivateFiles(files, run) {
     }
     return await run(paths);
   } finally {
-    removeFolder(dir);
-    privateFolders.delete(dir);
+    removeFolder(made);
+    privateFolders.delete(made);
   }
 }
 
