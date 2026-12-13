@@ -1,4 +1,7 @@
-# Claumini
+<p align="center"><img src="assets/icon.png" width="160" alt="Van Gogh, painted in his own style, wearing golden headphones over his bandaged ear"></p>
+
+<h1 align="center">Claumini</h1>
+
 
 **Claude + Gemini: an engineer with eyes and ears.**
 
@@ -76,7 +79,7 @@ claude
 
 ### 2. Install and sign in to the Antigravity CLI
 
-Install Google Antigravity's command-line tool, `agy`:
+Install Google Antigravity's command-line tool (`agy`) following the [official install guide](https://antigravity.google/docs/cli/install). At the time of writing it is one line:
 
 ```bash
 # macOS / Linux
@@ -88,7 +91,7 @@ curl -fsSL https://antigravity.google/cli/install.sh | bash
 irm https://antigravity.google/cli/install.ps1 | iex
 ```
 
-Then:
+Then sign in and check:
 
 ```bash
 agy login        # opens a browser; sign in with the Google account that has your Gemini plan
@@ -264,6 +267,10 @@ A tiny local web page that shows the whole idea in a few dozen lines:
 node examples/video-review/server.mjs
 # open the link it prints (http://127.0.0.1:4800/#t=<key>), paste the path of a video on your computer
 ```
+
+A sample recording with three planted bugs is included: `examples/video-review/sample/app-demo.avi`. Here is a real run on it:
+
+![Gemini lists what happens in the video with timestamps and problems; Claude turns them into a prioritized task list](assets/video-review.jpg)
 
 1. **Ask Gemini to watch**: Gemini returns a short summary and the notable moments with timestamps, each with a problem if something looks wrong.
 2. **Ask Claude for a task list**: Claude, with no tools and no project files, turns those problems into a short, prioritized list.
