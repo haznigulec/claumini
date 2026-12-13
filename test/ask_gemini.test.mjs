@@ -347,6 +347,14 @@ test('--image names the file to make: a folder there is refused before agy is as
     assert.ok(!existsSync(log), 'agy was not called');
   }
   assert.ok(!existsSync(path.join(work, 'covers.png')) && !existsSync(path.join(work, 'covers.jpg')), 'nothing was saved beside it');
+  // A file where a folder of the path should be.
+  const take = file('not-a-folder.wav');
+  for (const value of [path.join(take, 'cover.png'), path.join(take, 'new', 'cover.png')]) {
+    const r = ask(['--image', value, '--prompt', 'x'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: work });
+    assert.equal(r.code, 2, r.err);
+    assert.match(r.err, /--image: .*not-a-folder\.wav is not a folder, so the image cannot be saved at/);
+    assert.ok(!existsSync(log), 'agy was not called');
+  }
 });
 
 test('a link already at the image\'s name counts as a file there: the image goes beside it', { skip: process.platform === 'win32' && 'symbolic links need extra rights on Windows' }, () => {

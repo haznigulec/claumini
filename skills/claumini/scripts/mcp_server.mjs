@@ -430,7 +430,13 @@ function allowedTarget(p, at, what) {
   const isFolder = () => new CallError(`${what} ${full} is a folder: give the path of the image file to make, such as assets/cover.jpg`);
   if (!start.parts.length) throw isFolder();
   if (isHidden(start.parts)) throw hiddenError(what, full);
-  const { target: dir } = settle(walk(path.dirname(full), at, what, how), at, what, full, how);
+  const walked = walk(path.dirname(full), at, what, how);
+  const { target: dir } = settle(walked, at, what, full, how);
+  if (!walked.rest.length) {
+    let d = null;
+    try { d = lstatSync(dir); } catch { /* gone: ask_gemini.mjs makes it */ }
+    if (d && !d.isDirectory()) throw new CallError(`${what} ${full}: ${dir} is not a folder`);
+  }
   const target = path.join(dir, path.basename(full));
   let st = null;
   try { st = lstatSync(target); } catch { /* a new name */ }

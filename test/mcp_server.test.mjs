@@ -377,6 +377,14 @@ test('generate_image needs the path of a file: a folder is refused, and nothing 
   }
   assert.deepEqual(readdirSync(work).filter((n) => /^project\./.test(n)), [], 'nothing beside the project folder');
   assert.deepEqual(readdirSync(project).filter((n) => /^assets\./.test(n)), []);
+  file('assets/take.wav');
+  for (const target of ['assets/take.wav/cover.jpg', 'assets/take.wav/new/cover.jpg']) {
+    rmSync(log, { force: true });
+    const reply = await s.call('generate_image', { prompt: 'x', path: target });
+    assert.equal(reply.result.isError, true, target);
+    assert.match(texts(reply)[0], /take\.wav is not a folder/, target);
+    assert.ok(!existsSync(log), `agy was not called for ${target}`);
+  }
   await s.close();
 });
 

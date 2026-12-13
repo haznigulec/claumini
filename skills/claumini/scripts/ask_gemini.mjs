@@ -1356,11 +1356,12 @@ async function generateImage(values, prompt, model, minutes) {
   // The image's name is made from the path given: a folder there would put it beside that folder, as <folder>.jpg.
   const asked = path.resolve(values.image);
   if (isDir(asked)) stop(EXIT.usage, `--image names a folder (${asked}): give the path of the image file to make, such as ${path.join(asked, 'cover.jpg')}`);
-  if (noLinks) {
-    let at = path.dirname(asked);
-    while (!lexists(at) && path.dirname(at) !== at) at = path.dirname(at);
-    if (!linkFree(at)) linked(at);
-  }
+  // The folder it goes in, or the nearest one of its folders that exists, must be a folder: checked before agy spends
+  // anything.
+  let near = path.dirname(asked);
+  while (!lexists(near) && path.dirname(near) !== near) near = path.dirname(near);
+  if (noLinks && !linkFree(near)) linked(near);
+  if (!isDir(near)) stop(EXIT.usage, `--image: ${near} is not a folder, so the image cannot be saved at ${asked}`);
   checkSetup(model);
   const turn = await takeTurn(minutes);
   const dir = newRunFolder();
