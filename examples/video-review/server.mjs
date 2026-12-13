@@ -275,7 +275,10 @@ const server = http.createServer(async (req, res) => {
 // A port that is taken (by another panel, say) ends the start with a plain message instead of a stack trace.
 const cannotListen = (e) => {
   const why = e.code === 'EADDRINUSE' ? `port ${PORT} is already in use`
-    : e.code === 'EACCES' ? `this user may not use port ${PORT}` : String((e && e.message) || e);
+    : e.code === 'EACCES' ? (process.platform === 'win32'
+      ? `Windows has reserved port ${PORT} (netsh interface ipv4 show excludedportrange protocol=tcp lists the reserved ones)`
+      : `this user may not use port ${PORT}`)
+      : String((e && e.message) || e);
   process.stderr.write(`The panel could not start: ${why}. Set PORT to another port (PORT=0 picks a free one).\n`);
   process.exit(1);
 };

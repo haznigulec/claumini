@@ -13,15 +13,16 @@
 //
 // Folders: a call may use only files inside the folders given with --folder (any number of times; the plugin gives the
 // project's folder) and those the client names as its roots (a root that is a file allows that one file). Only when
-// neither is named does the folder the server was started in count, unless it is the home folder or the top of a
-// drive. A folder or root that was named but cannot be used (it does not exist, or the client has not said its roots)
-// is never replaced by another: calls say what is wrong. Inside those folders no hidden file or folder (a name that
-// starts with a dot, such as .git or .env) is sent, read as a schema or written; of two folders one inside the other,
-// the nearer one counts. A path is judged by its name first, so nothing outside the folders is touched, then by where
-// it leads: a link counts by where it points, and one that points outside is not followed. A relative path is taken
-// from the first of those folders. ask_gemini.mjs gets real paths and --no-links, so a file or folder that has become a
-// link since it was checked is refused, not followed (on Windows, a folder swapped for a link and back again in between
-// two checks can still slip through).
+// neither is named does the folder the server was started in count, unless it is the home folder or the top of a drive.
+// A folder or root that was named but cannot be used (it does not exist, or the client has not said its roots) is never
+// replaced by another: calls say what is wrong. A --folder that is empty, or still holds a ${...} variable the client
+// did not fill in, is left out as if it were not given (stderr says so). Inside those folders no hidden file or folder
+// (a name that starts with a dot, such as .git or .env) is sent, read as a schema or written; of two folders one inside
+// the other, the nearer one counts. A path is judged by its name first, so nothing outside the folders is touched, then
+// by where it leads: a link counts by where it points, and one that points outside is not followed. A relative path is
+// taken from the first of those folders. ask_gemini.mjs gets real paths and --no-links, so a file or folder that has
+// become a link since it was checked is refused, not followed (on Windows, a folder swapped for a link and back again
+// in between two checks can still slip through).
 // Progress: when a call asks for it (a progressToken), what ask_gemini.mjs reports becomes progress notifications, at
 // least one a minute. Cancelling a call (notifications/cancelled) stops its run, agy too, and removes its copies; no
 // answer or progress comes for it then. When the client goes away (standard input closes, or a stop signal comes),
@@ -294,6 +295,16 @@ async function rootsForCall() {
 const real = (p) => realpathSync.native(p);
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const unfilled = (f) => !f || f.includes('${'); // "${...}": a client that did not fill in a variable of its settings
+// The folder the server was started in, when it may count: never the home folder or the top of a drive.
+function startFolder() {
+  try {
+    const cwd = real(process.cwd());
+    let home = null;
+    try { home = real(os.homedir()); } catch { /* none */ }
+    if (cwd !== path.parse(cwd).root && cwd !== home) return { real: cwd, given: path.resolve(process.cwd()) };
+  } catch { /* gone */ }
+  return null;
+}
 // The places calls may use: folders, and single files (a root may be one), by their real paths and by the paths they
 // were named with (a folder named through a link). `trouble` says why a folder or root that was named cannot be used.
 function places() {
@@ -323,12 +334,8 @@ function places() {
     }
   }
   if (!named) {
-    try {
-      const cwd = real(process.cwd());
-      let home = null;
-      try { home = real(os.homedir()); } catch { /* none */ }
-      if (cwd !== path.parse(cwd).root && cwd !== home) folders.push({ real: cwd, given: path.resolve(process.cwd()) });
-    } catch { /* gone */ }
+    const start = startFolder();
+    if (start) folders.push(start);
   }
   const once = (list) => list.filter((x, i) => list.findIndex((y) => y.real === x.real) === i);
   return { folders: once(folders), files: once(files), trouble, named };
@@ -846,11 +853,13 @@ function toolCall(id, params) {
 // --- Starting and stopping -------------------------------------------------------------------------------------------
 // A --folder that cannot be used is said at the start too, so that the client's log for this server shows it. One that
 // is empty or holds a variable the client did not fill in is no mistake (a client may fill one in only where it has a
-// project), so it only counts as not given; that is said too, since calls then use other folders.
+// project), so it only counts as not given; that is said too, with the folders calls use instead, as places() decides.
 for (const f of options.folder || []) {
   if (unfilled(f)) {
-    process.stderr.write(`claumini: --folder ${JSON.stringify(f)} is ${f ? 'a variable the client did not fill in' : 'empty'}, so it counts as `
-      + 'not given: calls use the client\'s roots, or the folder the server was started in\n');
+    const instead = (options.folder || []).some((g) => !unfilled(g)) ? 'calls use the other folders given with --folder and the client\'s roots'
+      : startFolder() ? 'calls use the client\'s roots, or else the folder the server was started in'
+        : 'calls find no folder unless the client names its roots (the server was started in the home folder or at the top of a drive)';
+    process.stderr.write(`claumini: --folder ${JSON.stringify(f)} is ${f ? 'a variable the client did not fill in' : 'empty'}, so it counts as not given; ${instead}\n`);
     continue;
   }
   let ok = false;

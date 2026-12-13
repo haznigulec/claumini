@@ -342,7 +342,8 @@ test('says plainly when its port is taken or is not a port, instead of crashing'
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
-    child.on('exit', (code) => { clearTimeout(timer); resolve({ code, out, err }); });
+    // 'close', not 'exit': only then has all of its output been read.
+    child.on('close', (code) => { clearTimeout(timer); resolve({ code, out, err }); });
   });
   try {
     const { port } = taken.address();

@@ -545,10 +545,32 @@ test('with no folder to use, it says how to give it one rather than use the home
   const reply = await s.call('ask_gemini', { prompt: 'x', files: [path.join(home, 'a.wav')] });
   assert.equal(reply.result.isError, true);
   assert.match(texts(reply)[0], /no folder whose files it may use[\s\S]*--folder/);
-  // The client's log for the server says why those two were left out.
-  assert.match(s.err, /--folder "\$\{CLAUDE_PROJECT_DIR\}" is a variable the client did not fill in, so it counts as not given/);
-  assert.match(s.err, /--folder "" is empty, so it counts as not given/);
+  // The client's log for the server says why those two were left out, and that no folder is left.
+  const none = 'calls find no folder unless the client names its roots (the server was started in the home folder or at the top of a drive)';
+  assert.ok(s.err.includes(`--folder "\${CLAUDE_PROJECT_DIR}" is a variable the client did not fill in, so it counts as not given; ${none}\n`), s.err);
+  assert.ok(s.err.includes(`--folder "" is empty, so it counts as not given; ${none}\n`), s.err);
   await s.close();
+});
+
+test('says which folders calls use instead of a --folder the client did not fill in, and uses them', async () => {
+  file('a.wav');
+  writeFileSync(path.join(work, 'b.wav'), 'RIFF');
+  // With another --folder: that one and the roots, never the folder the server was started in.
+  const other = serve({ args: ['--folder', '${workspaceFolder}', '--folder', project], cwd: work });
+  await other.start();
+  assert.notEqual((await other.call('ask_gemini', { prompt: 'x', files: ['a.wav'] })).result.isError, true);
+  const refused = await other.call('ask_gemini', { prompt: 'x', files: [path.join(work, 'b.wav')] });
+  assert.equal(refused.result.isError, true);
+  assert.match(texts(refused)[0], /is outside the folders this server may use/);
+  assert.ok(other.err.includes('counts as not given; calls use the other folders given with --folder and the client\'s roots\n'), other.err);
+  await other.close();
+  // Alone, started in an ordinary folder: the roots, or else that folder.
+  const alone = serve({ args: ['--folder', '${workspaceFolder}'], cwd: project });
+  await alone.start();
+  const reply = await alone.call('ask_gemini', { prompt: 'x', files: ['a.wav'] });
+  assert.notEqual(reply.result.isError, true, JSON.stringify(reply.result));
+  assert.ok(alone.err.includes('counts as not given; calls use the client\'s roots, or else the folder the server was started in\n'), alone.err);
+  await alone.close();
 });
 
 test('a cancelled call stops its run, agy included, removes the copies and gets no answer', async () => {

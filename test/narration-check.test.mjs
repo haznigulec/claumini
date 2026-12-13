@@ -2,7 +2,7 @@
 //   node --test test/narration-check.test.mjs
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -64,10 +64,21 @@ test('trusts the result when the planted mistake is caught (any position, any wo
   }
 });
 
-test('passes on the warnings of ask_gemini.mjs once, and prints its notes with --help', () => {
-  const r = check(['--text', files.text, '--model', 'other-model', '--confirm', files.take2, files.take1]);
+test('passes on only the warnings of ask_gemini.mjs, each once, and prints its notes with --help', () => {
+  const runs = path.join(work, 'runs-warned');
+  const warning = 'warning: other-model does not look like a Gemini model; listening, watching and making images need one.\n';
+  const r = check(['--text', files.text, '--model', 'other-model', '--confirm', files.take2, files.take1], 'narration', { CLAUMINI_TMP: runs });
   assert.equal(r.code, 0, r.err);
-  assert.equal((r.err.match(/warning: other-model does not look like a Gemini model/g) || []).length, 1, r.err);
+  assert.equal(r.err, warning, 'the warning once, though both takes had it');
+  // A lock left by a run that is gone: ask_gemini.mjs says that it waits, which is over once the take is checked.
+  const lock = path.join(runs, 'agy.lock');
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, since: Date.now() - 3600000, most: 1000, until: Date.now() - 1000 }));
+  const old = new Date(Date.now() - 3600000);
+  utimesSync(lock, old, old);
+  const waited = check(['--text', files.text, '--model', 'other-model', files.take1], 'narration', { CLAUMINI_TMP: runs, CLAUMINI_TEST_LOCK_STALL_MS: '1000' });
+  assert.equal(waited.code, 0, waited.err);
+  assert.equal(waited.err, warning, 'no note about the wait that is over');
+  assert.ok(!existsSync(lock), 'the lock that was left was taken over, and removed at the end');
   const help = check(['--help']);
   assert.equal(help.code, 0, help.err);
   assert.match(help.out, /^Narration check: /);

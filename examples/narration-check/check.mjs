@@ -204,10 +204,10 @@ async function checkTake(recording, opts) {
     // A run that failed after Gemini had begun leaves that text on ask_gemini.mjs's stdout, which this script does not
     // pass on: its message keeps the quote of the text's start but not the pointer to that line.
     if (r.code !== 0) throw new Stop(r.code, r.err.replace(/ \(the text is on stdout, in the line with "partial"\)\./g, '.').trim() || `ask_gemini.mjs exited with code ${r.code}`);
-    // With --quiet, what ask_gemini.mjs still says after a success is its warnings (a model that does not look like a
-    // Gemini one, a file agy handles badly): pass them on, each once.
+    // Pass on ask_gemini.mjs's warnings (a model that does not look like a Gemini one, a file agy handles badly), each
+    // once: the lines that start with "warning: ". Its other notes, such as that it waited for another run, are over.
     for (const line of r.err.split(/\r?\n/)) {
-      if (line.trim() && !said.has(line)) { said.add(line); process.stderr.write(`${line}\n`); }
+      if (line.startsWith('warning: ') && !said.has(line)) { said.add(line); process.stderr.write(`${line}\n`); }
     }
     const { answer, files } = JSON.parse(r.out);
     // Gemini names recordings by their attached names (file1.mp3, file3.wav); map them back to target and control.

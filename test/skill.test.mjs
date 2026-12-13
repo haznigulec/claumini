@@ -66,9 +66,28 @@ test('every script, reference and schema the skill mentions exists', () => {
 
 test('every repository path the README mentions exists', () => {
   const readme = read(path.join(ROOT, 'README.md'));
-  for (const [mention] of readme.matchAll(/(?<![\w.-])(?:skills\/claumini|examples|test|\.claude-plugin)\/[\w./-]*[\w-]/g)) {
+  for (const [mention] of readme.matchAll(/(?<![\w.-])(?:skills\/claumini|examples|test|\.claude-plugin|assets)\/[\w./-]*[\w-]/g)) {
     assert.ok(existsSync(path.join(ROOT, mention)), `README mentions ${mention}, which does not exist`);
   }
+});
+
+test('links to other files lead to a file, and to a heading that exists there', () => {
+  const docs = [{ name: 'README.md', file: path.join(ROOT, 'README.md') }, { name: 'SKILL.md', file: path.join(SKILL_DIR, 'SKILL.md') }, ...references];
+  let checked = 0;
+  for (const doc of docs) {
+    const text = read(doc.file);
+    // Markdown links and images, and the README's own <img src="...">; not web addresses, not links within the file.
+    const targets = [...text.matchAll(/\]\(([^)\s]+)\)/g), ...(doc.name === 'README.md' ? text.matchAll(/<img src="([^"]+)"/g) : [])].map((m) => m[1]);
+    for (const target of targets) {
+      if (/^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('#')) continue;
+      const [file, anchor] = target.split('#');
+      const full = path.resolve(path.dirname(doc.file), decodeURIComponent(file));
+      assert.ok(existsSync(full), `${doc.name} links to ${file}, which does not exist`);
+      if (anchor) assert.ok(anchors(read(full)).has(anchor), `${doc.name} links to ${target}, but ${file} has no heading for #${anchor}`);
+      checked++;
+    }
+  }
+  assert.ok(checked >= 4, 'the README links to its pictures, its license and the references');
 });
 
 test('links inside a document point at headings that exist', () => {
