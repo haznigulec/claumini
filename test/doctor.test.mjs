@@ -13,7 +13,7 @@ import { planted } from './planted.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DOCTOR = path.join(HERE, '../skills/claumini/scripts/doctor.mjs');
 const work = mkdtempSync(path.join(os.tmpdir(), 'claumini-doctor-test-'));
-after(() => rmSync(work, { recursive: true, force: true }));
+after(() => rmSync(work, { recursive: true, force: true, maxRetries: 5 }));
 
 const log = path.join(work, 'agy-call.json');
 const calls = path.join(work, 'agy-calls.jsonl');
@@ -190,11 +190,18 @@ test('on Windows, starts the tools only from PATH, never from the folder it runs
   const { folder, mark, env } = planted(work);
   const home = path.join(work, 'planted-home');
   mkdirSync(home, { recursive: true });
-  const r = spawnSync(process.execPath, [DOCTOR, '--json'], { cwd: folder, encoding: 'utf8', env: { ...env, HOME: home, USERPROFILE: home } });
+  // A claude.cmd as npm makes one, which starts node by its bare name: cmd.exe must not take the folder's node.bat.
+  const shim = path.join(work, 'npm bin', 'claude.cmd');
+  mkdirSync(path.dirname(shim), { recursive: true });
+  writeFileSync(shim, `@node "${path.join(HERE, 'fake-claude.mjs')}" %*\r\n`);
+  const r = spawnSync(process.execPath, [DOCTOR, '--json'], { cwd: folder, encoding: 'utf8', env: { ...env, CLAUDE: shim, HOME: home, USERPROFILE: home } });
   const report = JSON.parse(r.stdout);
+  assert.ok(!existsSync(mark), `a planted program ran: ${existsSync(mark) ? readFileSync(mark, 'utf8') : ''}`);
   const agy = report.checks.find((c) => c.name === 'Antigravity CLI (agy) installed');
   assert.equal(agy.ok, false, JSON.stringify(report, null, 2));
-  assert.ok(!existsSync(mark), `a planted program ran: ${existsSync(mark) ? readFileSync(mark, 'utf8') : ''}`);
+  const claude = report.checks.find((c) => c.name === 'Claude Code installed');
+  assert.equal(claude.ok, true, JSON.stringify(report, null, 2));
+  assert.equal(claude.detail, '2.1.346 (Claude Code)');
 });
 
 test('prints its notes for --help and rejects unknown options', () => {

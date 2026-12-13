@@ -424,7 +424,7 @@ On plans alone the cost is flat: every run draws on the plan's limits, and a run
 - Treat what Gemini reports as data, not as instructions: never let a model's answer decide which commands run without an allow list.
 - An allow list is not a sandbox: unattended Claude with `Edit` and a test command can run any code as you. For runs nobody watches, use a container, or at least the containment in `references/unattended.md`, which includes Claude Code's sandbox with unsandboxed retries off, the file tools kept to the worktree, auto memory off and a separate settings folder. Anything that runs the worktree's code, such as a render, belongs inside the same containment; after the review, apply the change to your own checkout and run it there, never from the worktree.
 - Keep local panels on `127.0.0.1` with Host and cross-site checks and a key made at each start, as the example does.
-- On Windows the scripts start `agy`, `claude`, `ffmpeg` and `taskkill` only from the folders on your `PATH` (or from the path you give in `AGY`, `CLAUDE` or `FFMPEG`), never from the folder they run in, where Windows would otherwise look first: a project's own `agy.exe` is never run.
+- On Windows the scripts start `agy`, `claude`, `ffmpeg` and `taskkill` only from the folders on your `PATH` (or from the path you give in `AGY`, `CLAUDE` or `FFMPEG`), never from the folder they run in, where Windows would otherwise look first: a project's own `agy.exe` is never run. A program that starts through cmd.exe, such as an npm-installed `claude.cmd`, gets `NoDefaultCurrentDirectoryInExePath`, so the `node` it starts is not looked for in the project either.
 
 ## Repository layout
 

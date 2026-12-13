@@ -122,6 +122,9 @@ function findOnWindowsPath(cmd) {
   return null;
 }
 
+// cmd.exe by its whole path, told not to look in the current folder (the project) for the programs it starts: an npm
+// claude.cmd starts node by its bare name, and cmd.exe would otherwise look for it there first.
+const CMD = process.env.ComSpec || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
 function command(cmd, args) {
   if (/\.[cm]?js$/i.test(cmd)) return { file: process.execPath, args: [cmd, ...args] };
   if (process.platform !== 'win32') return { file: cmd, args };
@@ -131,7 +134,7 @@ function command(cmd, args) {
   const exe = path.join(path.dirname(found), 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
   if (existsSync(exe)) return { file: exe, args };
   const line = [found.replace(CMD_META, '^$1'), ...args.map(cmdArg)].join(' ');
-  return { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', `"${line}"`], verbatim: true };
+  return { file: CMD, args: ['/d', '/s', '/c', `"${line}"`], verbatim: true, env: { NoDefaultCurrentDirectoryInExePath: '1' } };
 }
 
 // Ask Claude to stop: SIGINT lets it end the turn and still report a result (SIGTERM would record none). Whatever is
@@ -220,7 +223,7 @@ async function main() {
   const run = command(CLAUDE, args);
   if (!run.file) throw new Stop(EXIT.signIn, missing);
   const child = spawn(run.file, run.args, {
-    cwd: path.resolve(o.cwd), env, windowsHide: true, windowsVerbatimArguments: Boolean(run.verbatim),
+    cwd: path.resolve(o.cwd), env: { ...env, ...run.env }, windowsHide: true, windowsVerbatimArguments: Boolean(run.verbatim),
   });
 
   // When this script is told to stop, Claude stops too. SIGTERM makes Claude Code end its turn, stop the commands it

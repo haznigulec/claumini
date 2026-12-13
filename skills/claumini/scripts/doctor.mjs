@@ -100,11 +100,15 @@ const winQuote = (arg) => (/^[\w\-.:\\/=@]+$/.test(arg) ? arg : `"${arg.replace(
 
 // Run a tool and capture its output. It gets no input and, on macOS and Linux, no terminal: so a tool that is not signed
 // in reports it instead of waiting for a code to be typed. On Windows, a program that is not an .exe (such as an
-// npm-installed claude.cmd) only starts through cmd.exe, by its whole path (see onPath).
+// npm-installed claude.cmd) only starts through cmd.exe, by its whole path (see onPath). cmd.exe is started by its whole
+// path too, and told not to look in the current folder (the project) for what it starts: an npm .cmd file starts node
+// by its bare name, which cmd.exe would otherwise look for there first.
+const CMD = process.env.ComSpec || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
 function tool(cmd, args, env = process.env) {
   const start = (file, argv, shell) => new Promise((resolve) => {
     const child = spawn(file, argv, {
-      shell, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', env: { ...env, NO_COLOR: '1' },
+      shell: shell ? CMD : false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32',
+      env: { ...env, NO_COLOR: '1', ...(shell ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}) },
     });
     let text = '';
     if (child.pid) running.add(child);

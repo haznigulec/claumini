@@ -104,6 +104,21 @@ test('passes awkward arguments unchanged through an npm-style claude.cmd', { ski
   assert.equal(valueOf(r.call.args, '--allowedTools'), 'Bash(npm test *)');
 });
 
+test('the node an npm-style claude.cmd starts by its bare name is never one in the project', { skip: process.platform !== 'win32' && 'only Windows looks in the current folder first' }, async () => {
+  // npm's claude.cmd starts node by its bare name, and cmd.exe would look for it in the current folder, the project, first.
+  const project = path.join(work, 'planted project');
+  const shim = path.join(work, 'npm bin', 'claude.cmd');
+  const mark = path.join(work, 'planted-node-ran.txt');
+  mkdirSync(project, { recursive: true });
+  mkdirSync(path.dirname(shim), { recursive: true });
+  for (const name of ['node.bat', 'node.cmd']) writeFileSync(path.join(project, name), `@echo off\r\necho ${name}>> "${mark}"\r\n`);
+  writeFileSync(shim, `@node "${path.join(HERE, 'fake-claude.mjs')}" %*\r\n`);
+  const r = await runClaude(['--cwd', project, '--quiet'], { env: { CLAUDE: shim } });
+  assert.ok(!existsSync(mark), `a planted node ran: ${existsSync(mark) ? readFileSync(mark, 'utf8') : ''}`);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.call.cwd, realpathSync.native(project));
+});
+
 test('keeps the API key only when asked', async () => {
   const r = await runClaude(['--cwd', tree, '--use-api-key', '--quiet'], { env: { ...BILLED, BASH_MAX_TIMEOUT_MS: '60000' } });
   assert.equal(r.code, 0, r.err);
