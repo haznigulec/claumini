@@ -840,6 +840,7 @@ test('takes the run folder out of paths inside objects, URIs, errors and sub-age
   assert.deepEqual(r.json().tools, [
     { tool: 'read_many', input: '{"Path":"file1.wav"}', error: 'cannot read file1.wav: file is too large' },
     { tool: 'open_uri', input: 'file1.wav' },
+    { tool: 'view_file', input: 'file1.wav' },
     { tool: 'subagent', input: 'listener: Transcribe file1.wav' },
   ]);
 });

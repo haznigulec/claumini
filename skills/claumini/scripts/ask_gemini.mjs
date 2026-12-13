@@ -423,7 +423,9 @@ function watchAgy(dir) {
     folder = new RegExp(`(?:file://)?/?(?:${alternatives.join('|')})(?:[\\\\/]|(?![\\w.-]))`, process.platform === 'linux' ? 'g' : 'gi');
     return folder;
   };
-  const strip = (s) => String(s).replace(folderPattern(), (m) => (/[\\/]$/.test(m) ? '' : '.'));
+  // A file:// URL counts as the path it stands for, however its characters were escaped (%3A, %7E, %20, ...).
+  const fromUrl = (u) => { try { return fileURLToPath(u); } catch { try { return decodeURIComponent(u); } catch { return u; } } };
+  const strip = (s) => String(s).replace(/\bfile:\/\/[^\s"'<>]*/gi, fromUrl).replace(folderPattern(), (m) => (/[\\/]$/.test(m) ? '' : '.'));
   // Every string in a tool's parameters, however deep, before JSON doubles the backslashes of a Windows path.
   const stripAll = (v, depth = 0) => (typeof v === 'string' ? strip(v) : !v || typeof v !== 'object' || depth > 8 ? v
     : Array.isArray(v) ? v.map((x) => stripAll(x, depth + 1)) : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, stripAll(x, depth + 1)])));

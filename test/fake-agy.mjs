@@ -408,12 +408,15 @@ switch (mode) {
   }
   case 'stream-paths': {
     // Paths in the run folder where Gemini's steps may show them: in objects inside a list, in a URI with its colon
-    // written %3A, in an error and in a sub-agent's role. Run with FAKE_AGY_CWD set to a Windows path.
+    // written %3A, in a URI with every letter escaped (as some tools escape ~ in a Windows short name such as
+    // RUNNER~1), in an error and in a sub-agent's role. Run with FAKE_AGY_CWD set to a Windows path.
     begin({ tools: false });
     const win = `${cwd}\\file1.wav`;
     const uri = `file:///${cwd.replace(/\\/g, '/').replace(':', '%3A')}/file1.wav`;
     step({ step_index: nextStep++, state: 'DONE', step_type: 'tool', tool_name: 'read_many', tool_info: { name: 'read_many', parameters: { Files: [{ Path: win }] }, error: { message: `cannot read ${win}: file is too large` } } });
     step({ step_index: nextStep++, state: 'DONE', step_type: 'tool', tool_name: 'open_uri', tool_info: { name: 'open_uri', parameters: { Uri: uri } } });
+    const escaped = `file:///${cwd.replace(/\\/g, '/').replace(/[a-z~]/gi, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}/file1.wav`;
+    step({ step_index: nextStep++, state: 'DONE', step_type: 'tool', tool_name: 'view_file', tool_info: { name: 'view_file', parameters: { Uri: escaped } } });
     step({ step_index: nextStep++, state: 'DONE', step_type: 'subagent', subagent_info: { subagents: [{ conversation_id: 'sub-1', type_name: 'listener', role: `Transcribe ${win}` }] } });
     write('fine');
     event('result', JSON.parse(envelope()));
@@ -480,7 +483,7 @@ switch (mode) {
     begin();
     write(process.env.FAKE_AGY_TEXT || 'Two problems so far: at 00:03 "pear" is read as "bear", and at 00:09');
     console.error('panic: lost the connection to the model');
-    process.exit(2);
+    process.exitCode = 2; // not process.exit(): that can drop output a slow reader has not taken yet (macOS)
     break;
   case 'stream-no-result':
     // Writes part of the answer and exits cleanly without a result (agy has been seen to drop its output).
