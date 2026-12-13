@@ -1,7 +1,7 @@
 // Tests for skills/claumini/scripts/run_claude.mjs with a fake claude:
 //   node --test test/run_claude.test.mjs
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -104,7 +104,7 @@ test('passes awkward arguments unchanged through an npm-style claude.cmd', { ski
   assert.equal(valueOf(r.call.args, '--allowedTools'), 'Bash(npm test *)');
 });
 
-test('the node an npm-style claude.cmd starts by its bare name is never one in the project', { skip: process.platform !== 'win32' && 'only Windows looks in the current folder first' }, async () => {
+test('the node an npm-style claude.cmd starts by its bare name is never one in the project', { skip: process.platform !== 'win32' && 'only Windows looks in the current folder first' }, async (t) => {
   // npm's claude.cmd starts node by its bare name, and cmd.exe would look for it in the current folder, the project, first.
   const project = path.join(work, 'planted project');
   const shim = path.join(work, 'npm bin', 'claude.cmd');
@@ -113,6 +113,10 @@ test('the node an npm-style claude.cmd starts by its bare name is never one in t
   mkdirSync(path.dirname(shim), { recursive: true });
   for (const name of ['node.bat', 'node.cmd']) writeFileSync(path.join(project, name), `@echo off\r\necho ${name}>> "${mark}"\r\n`);
   writeFileSync(shim, `@node "${path.join(HERE, 'fake-claude.mjs')}" %*\r\n`);
+  // First without the setting: cmd.exe then takes the project's node.bat, so the check below can tell.
+  spawnSync(`"${shim}" --version`, { shell: true, cwd: project, windowsHide: true, timeout: 30000 });
+  if (!existsSync(mark)) { t.skip('cmd.exe does not look in the current folder first here'); return; }
+  rmSync(mark);
   const r = await runClaude(['--cwd', project, '--quiet'], { env: { CLAUDE: shim } });
   assert.ok(!existsSync(mark), `a planted node ran: ${existsSync(mark) ? readFileSync(mark, 'utf8') : ''}`);
   assert.equal(r.code, 0, r.err);
