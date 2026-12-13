@@ -6,5 +6,11 @@
   "homepage": "https://github.com/haznigulec/claumini",
   "repository": "https://github.com/haznigulec/claumini",
   "license": "MIT",
-  "keywords": ["gemini", "antigravity", "agy", "audio", "video", "text-to-speech", "media-qa", "image-generation"]
+  "keywords": ["gemini", "antigravity", "agy", "audio", "video", "text-to-speech", "media-qa", "image-generation"],
+  "mcpServers": {
+    "claumini": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/skills/claumini/scripts/mcp_server.mjs", "--folder", "${CLAUDE_PROJECT_DIR}"]
+    }
+  }
 }

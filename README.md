@@ -24,6 +24,7 @@ Claumini teaches Claude how to hand those jobs to Gemini through Google's Antigr
 - [First steps](#first-steps)
 - [Letting Claude work while you are away](#letting-claude-work-while-you-are-away)
 - [The scripts](#the-scripts)
+- [Use it from other apps (MCP)](#use-it-from-other-apps-mcp)
 - [The examples](#the-examples)
 - [Making Gemini's answers trustworthy](#making-geminis-answers-trustworthy)
 - [What works today](#what-works-today)
@@ -112,7 +113,7 @@ Two of agy's settings matter here (see [Terms, privacy and costs](#terms-privacy
 /plugin install claumini@claumini
 ```
 
-Or in one step: `/plugin install claumini --marketplace haznigulec/claumini` (Claude Code 2.1.275 or newer). From a shell: `claude plugin marketplace add haznigulec/claumini`, then `claude plugin install claumini@claumini`. Start a new session (or run `/reload-plugins`) to load it. Third-party plugins don't update on their own: run `/plugin marketplace update claumini` in Claude Code, or `claude plugin update claumini@claumini` in a shell, to get a newer version.
+Or in one step: `/plugin install claumini --marketplace haznigulec/claumini` (Claude Code 2.1.275 or newer). From a shell: `claude plugin marketplace add haznigulec/claumini`, then `claude plugin install claumini@claumini`. Start a new session (or run `/reload-plugins`) to load it. Third-party plugins don't update on their own: run `/plugin marketplace update claumini` in Claude Code, or `claude plugin update claumini@claumini` in a shell, to get a newer version. The plugin also gives Claude [Claumini's MCP tools](#use-it-from-other-apps-mcp).
 
 **Or copy the folder.** Get this repository (`git clone https://github.com/haznigulec/claumini.git`, or download the ZIP and unpack it), then copy `skills/claumini` into your Claude skills folder. Personal (all projects):
 
@@ -258,9 +259,44 @@ Runs `claude -p` in that folder with `--permission-mode dontAsk` and your allow 
 
 Checks Node, `agy` (version, sign-in or, on the API-key route, `GEMINI_API_KEY`, quota left, whether its model is a Gemini model, settings that change what headless runs do or cost, and global rules that agy adds to every run), Claude Code and its sign-in with its expiry date (optional: needed only to start Claude from a script), ffmpeg, and whether an API key or an `apiKeyHelper` would be billed instead of your plan. It starts no model turn. Prints what to fix; exit code 0 when everything required is ready. `--json` for scripts.
 
+### `mcp_server.mjs`: the same, as tools for apps that speak MCP
+
+An MCP server whose tools, `ask_gemini`, `generate_image` and `check_setup`, run the scripts above. See [Use it from other apps (MCP)](#use-it-from-other-apps-mcp).
+
 ### Schemas
 
 `skills/claumini/schemas/` holds JSON Schemas to start from; the scripts also find them by name (`--schema narration-check`). For Gemini: `narration-check.schema.json` (recordings against the text they should say) and `media-review.schema.json` (most other reviews); both ask for the findings first and the verdict last, an explicit `ok` verdict, `sure`/`unsure` per finding and a category or topic, which the [trust habits](#making-geminis-answers-trustworthy) rely on. For unattended Claude: `fix-result.schema.json` (status, summary, files changed, checks run, and what is left for a person).
+
+## Use it from other apps (MCP)
+
+`skills/claumini/scripts/mcp_server.mjs` makes Claumini an [MCP](https://modelcontextprotocol.io) server, so apps that speak MCP can use Gemini's ears, eyes and pictures without running a script: Claude Desktop, Cursor, VS Code and others. In Claude Code it is also a narrower thing to allow than a shell command. Its three tools:
+
+| Tool | What it does |
+|---|---|
+| `ask_gemini` | Gemini listens to, watches or reads `files` and answers `prompt`: as text, or as an object with `schema` (a bundled schema's name such as `media-review`, a `.json` file, or the schema itself). Also takes `model`, `timeout_minutes` and `keep_names`. |
+| `generate_image` | Gemini makes one image from `prompt` and saves it at `path`, never over an existing file. With `include_image` the result shows the image too. |
+| `check_setup` | The `doctor.mjs` checklist. |
+
+Each call runs `ask_gemini.mjs` or `doctor.mjs`, so everything said about them holds: the copies under neutral names, one run at a time, agy without other tools' keys. The answer comes first, then `About this run` with `files`, `tokens` and `tools`. A call that fails is an error that gives the helper's message and exit code (after `3`, `4` or `6`, stop and look, as with the script), and what Gemini had written if it had begun, marked unfinished. While Gemini works the server reports progress to apps that ask for it. Cancelling a call stops its run, agy included, and removes the copies; so does closing the app. It needs Node and agy, nothing else.
+
+**It only uses files in your project.** A call can use files only inside the folders given with `--folder`, which can be repeated, and those the app names as its roots, if it does. With neither, it uses the folder it was started in, unless that is your home folder or the top of a drive. Hidden files and folders (`.git`, `.env`, `.ssh`, ...) are never sent, read as a schema or written. A path counts where it really leads, after links, and a relative path starts from the first folder.
+
+**Claude Code.** The plugin starts the server by itself and gives it the project's folder (see `mcpServers` in `.claude-plugin/plugin.json`); `/mcp` shows it. Claude can then call the tools instead of running the script, and you can allow them without allowing a shell command: in `.claude/settings.json`, `"permissions": {"allow": ["mcp__plugin_claumini_claumini__*"]}` allows all three, and `mcp__plugin_claumini_claumini__ask_gemini` only that one.
+
+**Other apps.** Clone this repository, then give the app this server, with your own paths. For Claude Desktop, in `claude_desktop_config.json` (from the Claude menu: Settings, Developer, Edit Config; the file is in `~/Library/Application Support/Claude/` on macOS and in `%APPDATA%\Claude\` on Windows):
+
+```json
+{
+  "mcpServers": {
+    "claumini": {
+      "command": "node",
+      "args": ["/path/to/claumini/skills/claumini/scripts/mcp_server.mjs", "--folder", "/path/to/your/project"]
+    }
+  }
+}
+```
+
+VS Code's Copilot reads the same `mcpServers` from a `.mcp.json` in the workspace's top folder, or from `~/.copilot/mcp-config.json` for every workspace; add `"type": "stdio"` to the server there. Other apps take the same command and arguments in their own MCP settings. On Windows, write the paths with forward slashes (`C:/Users/you/claumini/...`) or doubled backslashes. Settings such as `CLAUMINI_MODEL`, or `AGY` when agy is not on the app's `PATH`, go in an `"env"` object next to `"args"`. A call takes minutes: if an app gives up on a tool call sooner, raise its time limit for this server.
 
 ## The examples
 
@@ -345,6 +381,8 @@ Which Gemini models you get depends on the plan (in December 2026, Free and Plus
 | The same small glitch comes back every run | Media regenerated with a fixed random seed repeats its glitches, and a confirmation take with the same seed only repeats them. Use a different seed for the confirmation take. |
 | The panel says to open it with the link the server printed | The page was opened without its key. Use the link the server printed at its last start; each start makes a new key. |
 | Windows: `claude` cannot be started from Node | An npm-installed `claude` is a `.cmd` shim, which starts only through cmd.exe. Start `claude.exe` directly instead: the native installer puts it on your `PATH`, and npm puts it under `node_modules\@anthropic-ai\claude-code\bin` next to the shim. `run_claude.mjs` does this for you. |
+| An MCP call says a file "is outside the folders this server may use" | The MCP server uses only files in the app's workspace folders and those given with `--folder`, never hidden ones. Copy the file into the project, or add its folder with another `--folder` in the app's settings for the server. |
+| An app cannot start the Claumini MCP server, or its calls end with exit code 3 although agy works in your terminal | Apps started from the desktop may not get your terminal's `PATH`. Give `command` the full path of node (`which node`; on Windows `where node`), and set `AGY` in the server's `env` to the full path of agy. |
 
 ## Terms, privacy and costs
 
@@ -390,10 +428,10 @@ On plans alone the cost is flat: every run draws on the plan's limits, and a run
 
 | Path | What it is |
 |---|---|
-| `.claude-plugin/` | `plugin.json` and `marketplace.json`, which make this repository installable with `/plugin` |
+| `.claude-plugin/` | `plugin.json` and `marketplace.json`, which make this repository installable with `/plugin`; `plugin.json` also starts the MCP server |
 | `skills/claumini/SKILL.md` | The skill Claude reads: roles, asking Gemini, trustworthy answers, acting on reports, pitfalls |
 | `skills/claumini/references/` | Read by Claude only when needed: `media-qa.md` (checks without a model, speech recognition, video frames, long files), `unattended.md` (running Claude from a script), `panel.md` (a safe local panel) |
-| `skills/claumini/scripts/` | `ask_gemini.mjs` (media to JSON answers, and image generation), `run_claude.mjs` (Claude on one task, unattended), `audio_checks.mjs`, `doctor.mjs` |
+| `skills/claumini/scripts/` | `ask_gemini.mjs` (media to JSON answers, and image generation), `run_claude.mjs` (Claude on one task, unattended), `audio_checks.mjs`, `doctor.mjs`, `mcp_server.mjs` (the same as tools for apps that speak MCP) |
 | `skills/claumini/schemas/` | JSON Schemas for structured answers from Gemini and from unattended Claude |
 | `examples/video-review/` | A local panel: Gemini watches, Claude plans |
 | `examples/narration-check/` | Checks a recording against its text, with a planted control and a second take |

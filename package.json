@@ -7,6 +7,6 @@
     "node": ">=18.3"
   },
   "scripts": {
-    "test": "node --test test/ask_gemini.test.mjs test/audio_checks.test.mjs test/doctor.test.mjs test/narration-check.test.mjs test/run_claude.test.mjs test/server.test.mjs test/skill.test.mjs"
+    "test": "node --test test/ask_gemini.test.mjs test/audio_checks.test.mjs test/doctor.test.mjs test/mcp_server.test.mjs test/narration-check.test.mjs test/run_claude.test.mjs test/server.test.mjs test/skill.test.mjs"
   }
 }

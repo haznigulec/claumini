@@ -45,6 +45,8 @@ Tools change: `agy models` lists the models on the account, `agy usage` shows th
 
 `${CLAUDE_SKILL_DIR}` is this skill's folder (if it shows up literally, use the folder this file is in), and the other paths in this file are relative to it. Run the scripts by their full path from the user's project, so that file arguments stay relative to the project; a bundled schema can be named on its own (`--schema narration-check`). When you build a tool for the user, copy `scripts/ask_gemini.mjs` (and any schema it uses) into their project, so the tool does not depend on where the skill is installed.
 
+If this session has Claumini's MCP tools (`ask_gemini`, `generate_image` and `check_setup`, which the plugin adds), prefer them: they run this same helper under the same rules, with no shell command to allow and no command time limit to manage. They take the same things (`prompt`, `files`, `schema`, `model`, `timeout_minutes`; `path` for an image), but only files inside the project, and none in hidden folders. The answer comes first, then `About this run` with `files`, `tokens` and `tools`; a failed call is an error that gives the exit code, and everything below applies to it.
+
 ```bash
 # a question about a recording, answered as text
 node "${CLAUDE_SKILL_DIR}/scripts/ask_gemini.mjs" --prompt "Describe what happens, with timestamps." demo.mp4
