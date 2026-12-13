@@ -342,8 +342,8 @@ function places() {
 }
 
 class CallError extends Error {}
-const NO_FOLDERS = 'this server has no folder whose files it may use: it was started in the home folder or at the top of a '
-  + 'drive, and the client named no roots. Give it the project\'s folder with --folder <path> in the client\'s settings '
+const NO_FOLDERS = 'this server has no folder whose files it may use: it was started in the home folder, at the top of a '
+  + 'drive or in a folder that is gone, and the client named no roots. Give it the project\'s folder with --folder <path> in the client\'s settings '
   + 'for this server.';
 function noPlaces(at) {
   if (!at.named) return new CallError(NO_FOLDERS);
@@ -857,8 +857,10 @@ function toolCall(id, params) {
 for (const f of options.folder || []) {
   if (unfilled(f)) {
     const instead = (options.folder || []).some((g) => !unfilled(g)) ? 'calls use the other folders given with --folder and the client\'s roots'
-      : startFolder() ? 'calls use the client\'s roots, or else the folder the server was started in'
-        : 'calls find no folder unless the client names its roots (the server was started in the home folder or at the top of a drive)';
+      : startFolder() ? 'calls use the client\'s roots, or the folder the server was started in if the client has none; roots that '
+        + 'cannot be listed or used are never replaced by it'
+        : 'calls find no folder unless the client names its roots (the server was started in the home folder, at the top of a drive '
+          + 'or in a folder that is gone)';
     process.stderr.write(`claumini: --folder ${JSON.stringify(f)} is ${f ? 'a variable the client did not fill in' : 'empty'}, so it counts as not given; ${instead}\n`);
     continue;
   }

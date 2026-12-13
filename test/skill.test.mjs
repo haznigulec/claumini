@@ -29,9 +29,11 @@ function frontmatter(text) {
   return { fields, body: text.slice(m[0].length) };
 }
 
-// GitHub's heading anchors: lowercase, punctuation dropped, spaces turned into hyphens.
+// GitHub's heading anchors: lowercase, punctuation dropped, spaces turned into hyphens. A "# ..." line inside a fenced
+// code block is a comment of the code, not a heading.
 const slug = (heading) => heading.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s/g, '-');
-const anchors = (text) => new Set(text.split('\n').filter((l) => /^#{1,6} /.test(l)).map((l) => slug(l.replace(/^#+ /, ''))));
+const noFences = (text) => text.replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, '');
+const anchors = (text) => new Set(noFences(text).split('\n').filter((l) => /^#{1,6} /.test(l)).map((l) => slug(l.replace(/^#+ /, ''))));
 
 test('the frontmatter follows the Agent Skills specification', () => {
   const { fields } = frontmatter(skill);

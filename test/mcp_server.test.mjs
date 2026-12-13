@@ -546,7 +546,7 @@ test('with no folder to use, it says how to give it one rather than use the home
   assert.equal(reply.result.isError, true);
   assert.match(texts(reply)[0], /no folder whose files it may use[\s\S]*--folder/);
   // The client's log for the server says why those two were left out, and that no folder is left.
-  const none = 'calls find no folder unless the client names its roots (the server was started in the home folder or at the top of a drive)';
+  const none = 'calls find no folder unless the client names its roots (the server was started in the home folder, at the top of a drive or in a folder that is gone)';
   assert.ok(s.err.includes(`--folder "\${CLAUDE_PROJECT_DIR}" is a variable the client did not fill in, so it counts as not given; ${none}\n`), s.err);
   assert.ok(s.err.includes(`--folder "" is empty, so it counts as not given; ${none}\n`), s.err);
   await s.close();
@@ -569,7 +569,8 @@ test('says which folders calls use instead of a --folder the client did not fill
   await alone.start();
   const reply = await alone.call('ask_gemini', { prompt: 'x', files: ['a.wav'] });
   assert.notEqual(reply.result.isError, true, JSON.stringify(reply.result));
-  assert.ok(alone.err.includes('counts as not given; calls use the client\'s roots, or else the folder the server was started in\n'), alone.err);
+  assert.ok(alone.err.includes('counts as not given; calls use the client\'s roots, or the folder the server was started in if the client has none; '
+    + 'roots that cannot be listed or used are never replaced by it\n'), alone.err);
   await alone.close();
 });
 
