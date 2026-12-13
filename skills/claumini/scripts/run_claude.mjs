@@ -108,9 +108,11 @@ const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
 const cmdArg = (arg) => `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')}"`
   .replace(CMD_META, '^$1').replace(CMD_META, '^$1');
 
+// A program named without a folder is found on PATH alone, in its whole folders: Node and cmd.exe would look in the
+// current folder first (the project), where a planted claude.exe would win. One that is not found is not started.
 function findOnWindowsPath(cmd) {
   const exts = path.extname(cmd) ? [''] : ['.exe', '.com', '.cmd', '.bat'];
-  const dirs = /[\\/]/.test(cmd) ? [''] : (process.env.PATH || '').split(';').map((d) => d.replace(/"/g, '')).filter(Boolean);
+  const dirs = /[\\/]/.test(cmd) ? [''] : (process.env.PATH || '').split(';').map((d) => d.replace(/"/g, '').trim()).filter((d) => d && path.isAbsolute(d));
   for (const dir of dirs) {
     for (const ext of exts) {
       const full = path.resolve(dir, cmd + ext);
@@ -124,7 +126,8 @@ function command(cmd, args) {
   if (/\.[cm]?js$/i.test(cmd)) return { file: process.execPath, args: [cmd, ...args] };
   if (process.platform !== 'win32') return { file: cmd, args };
   const found = findOnWindowsPath(cmd);
-  if (!found || /\.(exe|com)$/i.test(found)) return { file: found || cmd, args };
+  if (!found) return { file: null, args };
+  if (/\.(exe|com)$/i.test(found)) return { file: found, args };
   const exe = path.join(path.dirname(found), 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
   if (existsSync(exe)) return { file: exe, args };
   const line = [found.replace(CMD_META, '^$1'), ...args.map(cmdArg)].join(' ');
@@ -133,9 +136,10 @@ function command(cmd, args) {
 
 // Ask Claude to stop: SIGINT lets it end the turn and still report a result (SIGTERM would record none). Whatever is
 // still running after the grace period is killed. Windows has no gentle signal for this, so the whole tree ends at once.
+const TASKKILL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
 function halt(child, graceMs) {
   if (process.platform === 'win32') {
-    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill());
+    spawn(TASKKILL, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill());
     return;
   }
   child.kill('SIGINT');
@@ -212,7 +216,9 @@ async function main() {
   if (o.model) args.push('--model', o.model);
   args.push(...extra);
 
+  const missing = 'claude was not found. Install Claude Code, or set CLAUDE to its full path.';
   const run = command(CLAUDE, args);
+  if (!run.file) throw new Stop(EXIT.signIn, missing);
   const child = spawn(run.file, run.args, {
     cwd: path.resolve(o.cwd), env, windowsHide: true, windowsVerbatimArguments: Boolean(run.verbatim),
   });
@@ -222,7 +228,7 @@ async function main() {
   let stoppedBy = null;
   const onSignal = (signal) => {
     if (process.platform === 'win32') {
-      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill());
+      spawn(TASKKILL, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill());
     } else if (!stoppedBy) {
       child.kill('SIGTERM');
       setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 10000).unref();
@@ -270,7 +276,6 @@ async function main() {
   child.stdout.destroy();
   child.stderr.destroy();
 
-  const missing = 'claude was not found. Install Claude Code, or set CLAUDE to its full path.';
   if (outcome.spawnError) {
     if (outcome.spawnError.code === 'ENOENT') throw new Stop(EXIT.signIn, missing);
     throw new Stop(EXIT.failed, `could not start claude: ${outcome.spawnError.message}`);

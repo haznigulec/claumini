@@ -4,12 +4,13 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
-  symlinkSync, utimesSync, writeFileSync,
+  symlinkSync, utimesSync, watch, writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { planted } from './planted.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ASK = path.join(HERE, '../skills/claumini/scripts/ask_gemini.mjs');
@@ -27,6 +28,14 @@ mkdirSync(home);
 after(() => rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+// A home of its own with agy's folder for this run's conversation (conv-123, as the fake says), where the fake can save
+// its picture: with --no-links an image is taken only from agy's own folders. `env` points HOME there.
+function agyHome(name) {
+  const h = path.join(work, name);
+  const dir = path.join(h, '.gemini', 'antigravity-cli', 'brain', 'conv-123');
+  mkdirSync(dir, { recursive: true });
+  return { dir, env: { HOME: h, USERPROFILE: h } };
+}
 
 // Settings a developer may have in their own shell, which would change what these tests see.
 const CLEAN = { CLAUMINI_MODEL: '', CLAUMINI_PROGRESS: '', CLAUMINI_START_LIMIT_MINUTES: '', CLAUMINI_AGY_OUTPUT: '' };
@@ -347,13 +356,22 @@ test('never replaces an existing file with a new image', () => {
 test('--image names the file to make: a folder there is refused before agy is asked', () => {
   const folder = path.join(work, 'covers');
   mkdirSync(folder, { recursive: true });
-  for (const value of [folder, `${folder}${path.sep}`, path.join(folder, '..', 'covers')]) {
-    const r = ask(['--image', value, '--prompt', 'x'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: work });
-    assert.equal(r.code, 2, r.err);
-    assert.match(r.err, /--image names a folder \(.*\): give the path of the image file to make, such as .*cover\.jpg/);
-    assert.ok(!existsSync(log), 'agy was not called');
+  // By its real path: --no-links refuses a path with a link on its way, as macOS's temporary folder has (and Windows's,
+  // a short name).
+  const realWork = realpathSync.native(work);
+  // A path that ends with a separator, . or .. names a folder too, whether it is there yet or not.
+  const fresh = path.join(realWork, 'covers-new');
+  for (const value of [folder, `${folder}${path.sep}`, `${folder}${path.sep}..${path.sep}covers`, `${fresh}${path.sep}`, `${fresh}/`,
+    `${fresh}${path.sep}.`, `${fresh}${path.sep}sub${path.sep}..`]) {
+    for (const flags of [[], ['--no-links']]) {
+      const r = ask([...flags, '--image', value, '--prompt', 'x'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: work });
+      assert.equal(r.code, 2, `${value}: ${r.err}`);
+      assert.match(r.err, /--image names a folder \(.*\): give the path of the image file to make, such as .*cover\.jpg/);
+      assert.ok(!existsSync(log), 'agy was not called');
+    }
   }
   assert.ok(!existsSync(path.join(work, 'covers.png')) && !existsSync(path.join(work, 'covers.jpg')), 'nothing was saved beside it');
+  assert.ok(!existsSync(fresh) && !readdirSync(work).some((n) => n.startsWith('covers-new')), 'no folder, nothing beside it');
   // A file where a folder of the path should be.
   const take = file('not-a-folder.wav');
   for (const value of [path.join(take, 'cover.png'), path.join(take, 'new', 'cover.png')]) {
@@ -364,16 +382,19 @@ test('--image names the file to make: a folder there is refused before agy is as
   }
   // A name the system cannot make, the image's own or a folder's on the way to it.
   const names = [
-    [path.join(work, 'long', `${'x'.repeat(250)}.png`), /--image: the image's name x+ is too long \(250 bytes before the extension; the most is 245\), so the image cannot be saved at /],
-    [path.join(work, 'long', 'y'.repeat(256), 'cover.png'), /--image: the folder name y+ is too long \(256 bytes; the most is 255\), so the image cannot be saved at /],
+    [path.join(realWork, 'long', `${'x'.repeat(250)}.png`), /--image: the image's name x+ is too long \(250 bytes before the extension; the most is 245\), so the image cannot be saved at /],
+    [path.join(realWork, 'long', 'y'.repeat(256), 'cover.png'), /--image: the folder name y+ is too long \(256 bytes; the most is 255\), so the image cannot be saved at /],
   ];
   if (process.platform === 'win32') {
     names.push(
-      [path.join(work, 'long', 'con.png'), /--image: the image's name con\.png is a name that Windows keeps for a device/],
-      [path.join(work, 'long', 'aux', 'cover.png'), /--image: the folder name aux is a name that Windows keeps for a device/],
-      [path.join(work, 'long', 'a|b.png'), /--image: the image's name a\|b\.png holds a character that Windows does not allow/],
-      [path.join(work, 'long', 'dots.', 'cover.png'), /--image: the folder name dots\. ends with a dot or a space/],
+      [path.join(realWork, 'long', 'con.png'), /--image: the image's name con\.png is a name that Windows keeps for a device/],
+      [path.join(realWork, 'long', 'aux', 'cover.png'), /--image: the folder name aux is a name that Windows keeps for a device/],
+      [path.join(realWork, 'long', 'a|b.png'), /--image: the image's name a\|b\.png holds a character that Windows does not allow/],
+      [path.join(realWork, 'long', 'dots.', 'cover.png'), /--image: the folder name dots\. ends with a dot or a space/],
     );
+  } else {
+    // Names that fit, in a path the system cannot take whole.
+    names.push([path.join(realWork, 'long', ...Array(20).fill('d'.repeat(250)), 'cover.png'), /--image: the path is too long \(\d+ bytes; the most is \d+\), so the image cannot be saved at /]);
   }
   for (const [value, pattern] of names) {
     for (const flags of [[], ['--no-links']]) {
@@ -386,17 +407,42 @@ test('--image names the file to make: a folder there is refused before agy is as
   }
 });
 
+test('on Windows, starts agy only from PATH, never from the run folder of copies or the folder it runs in', { skip: process.platform !== 'win32' && 'only Windows looks in the current folder first' }, () => {
+  const { folder, mark, env } = planted(path.join(work, 'win-planted'));
+  // --keep-names would put agy.exe among the copies, in the folder agy is started in.
+  const r = spawnSync(process.execPath, [ASK, '--keep-names', '--prompt', 'x', path.join(folder, 'agy.exe')], {
+    cwd: folder, encoding: 'utf8', timeout: 120000, env: { ...env, ...CLEAN, CLAUMINI_TMP: runs, HOME: home, USERPROFILE: home },
+  });
+  assert.equal(r.status, 3, r.stderr);
+  assert.match(r.stderr, /agy was not found/);
+  assert.ok(!existsSync(mark), 'no planted program ran');
+});
+
 test('an image that cannot be saved leaves no folder made for it', {
   skip: (process.platform === 'win32' && 'file permissions work otherwise on Windows')
-    || (process.getuid && process.getuid() === 0 && 'root can read any file'),
+    || (process.getuid && process.getuid() === 0 && 'root can read and write any file'),
 }, () => {
   for (const flags of [[], ['--no-links']]) {
-    const cliFolder = path.join(work, `cli-images-unreadable${flags.length}`);
-    mkdirSync(cliFolder, { recursive: true });
+    const agy = agyHome(`home-unsaved${flags.length}`);
+    const picture = path.join(agy.dir, 'generated image.png');
     // By its real path: --no-links refuses a path with a link on its way, as macOS's temporary folder has.
     const top = path.join(realpathSync.native(work), `unsaved${flags.length}`);
-    const r = ask([...flags, '--image', path.join(top, 'a', 'b', 'cover.png'), '--prompt', 'x'],
-      { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: cliFolder, FAKE_IMAGE_MODE: '000' });
+    const target = path.join(top, 'a', 'b', 'cover.png');
+    // A picture agy made that cannot be read is refused before any folder is made.
+    let r = ask([...flags, '--image', target, '--prompt', 'x'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: agy.dir, FAKE_IMAGE_MODE: '000', ...agy.env });
+    rmSync(picture, { force: true });
+    assert.equal(r.code, 1, r.err);
+    assert.match(r.err, /the image could not be saved at .*cover\.png: agy's image .* cannot be opened \(EACCES\)/);
+    assert.ok(!existsSync(top), 'no folder was made');
+    // A folder on the way that cannot be made (the ones made here get no write permission, under this umask): the
+    // folders made before it are taken away again.
+    const umask = process.umask(0o222);
+    try {
+      r = ask([...flags, '--image', target, '--prompt', 'x'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: agy.dir, ...agy.env });
+    } finally {
+      process.umask(umask);
+      rmSync(picture, { force: true });
+    }
     assert.equal(r.code, 1, r.err);
     assert.match(r.err, /the image could not be saved at .*cover\.png: .*EACCES/);
     assert.ok(!existsSync(top), 'the folders made for it were taken away');
@@ -411,13 +457,50 @@ test('a link already at the image\'s name counts as a file there: the image goes
   mkdirSync(folder, { recursive: true });
   const elsewhere = path.join(work, 'elsewhere-cover.png');
   symlinkSync(elsewhere, path.join(folder, 'cover.png')); // leads nowhere yet
+  const agy = agyHome('home-link-at-name');
+  const painted = (flags) => (flags.length ? { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: agy.dir, ...agy.env } : { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: cliFolder });
   for (const flags of [[], ['--no-links']]) {
-    const r = ask([...flags, '--image', path.join(folder, 'cover.png'), '--prompt', 'x'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: cliFolder });
+    const r = ask([...flags, '--image', path.join(folder, 'cover.png'), '--prompt', 'x'], painted(flags));
     assert.equal(r.code, 0, r.err);
     assert.equal(path.dirname(r.json().image), folder);
     assert.match(path.basename(r.json().image), /^cover-\d\.png$/);
     assert.ok(!existsSync(elsewhere), 'nothing was written where the link leads');
   }
+  // A link there to a folder: with --no-links it is not looked up, only a name taken; without, it names a folder.
+  const outsideFolder = path.join(work, 'outside-poster-folder');
+  mkdirSync(outsideFolder);
+  symlinkSync(outsideFolder, path.join(folder, 'poster.png'));
+  let r = ask(['--no-links', '--image', path.join(folder, 'poster.png'), '--prompt', 'x'], painted(['--no-links']));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().image, path.join(folder, 'poster-2.png'));
+  assert.deepEqual(readdirSync(outsideFolder), []);
+  r = ask(['--image', path.join(folder, 'poster.png'), '--prompt', 'x'], painted([]));
+  assert.equal(r.code, 2, r.err);
+  assert.match(r.err, /--image names a folder/);
+});
+
+test('with --no-links, the image comes only from agy\'s own folders, never from a path the reply names elsewhere', () => {
+  const real = realpathSync.native(work);
+  const agy = agyHome('home-own-folders');
+  // A picture someone put in the project for the reply to name, new enough to pass for this run's.
+  const plantedArt = path.join(real, 'planted-art');
+  mkdirSync(plantedArt, { recursive: true });
+  let r = ask(['--no-links', '--image', path.join(real, 'from-planted', 'cover.png'), '--prompt', 'x'],
+    { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: plantedArt, ...agy.env });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /no new image came back/);
+  assert.ok(!existsSync(path.join(real, 'from-planted')), 'nothing was saved');
+  // Without --no-links the same reply is taken: the script then runs for the user, whose agy may keep pictures anywhere.
+  r = ask(['--image', path.join(real, 'from-planted', 'cover.png'), '--prompt', 'x'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: plantedArt, ...agy.env });
+  assert.equal(r.code, 0, r.err);
+  // In this run's conversation folder it is taken, by its real path, and so it is in the run folder.
+  r = ask(['--no-links', '--image', path.join(real, 'from-brain.png'), '--prompt', 'x'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: agy.dir, ...agy.env });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().source, path.join(realpathSync.native(agy.dir), 'generated image.png'));
+  assert.equal(readFileSync(r.json().image, 'utf8'), 'IMAGEDATA');
+  r = ask(['--no-links', '--image', path.join(real, 'from-run.png'), '--prompt', 'x'], { FAKE_AGY_MODE: 'image-in-cwd', FAKE_IMAGE_REPLY: 'path', ...agy.env });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().image, path.join(real, 'from-run.png'));
 });
 
 test('with --no-links, a file, schema or image folder reached through a link is refused, before agy is asked', { skip: process.platform === 'win32' && 'symbolic links need extra rights on Windows' }, () => {
@@ -445,7 +528,7 @@ test('with --no-links, a file, schema or image folder reached through a link is 
   assert.ok(!existsSync(path.join(work, 'nolinks', 'new')));
 });
 
-test('with --no-links, a file or image folder swapped for a link while the run waits its turn is refused, not followed', { skip: process.platform === 'win32' && 'symbolic links need extra rights on Windows' }, async () => {
+test('with --no-links, a file or image folder swapped for a link (or a pipe) while the run waits its turn is refused, not followed', { skip: process.platform === 'win32' && 'symbolic links need extra rights on Windows' }, async () => {
   const real = realpathSync.native(work);
   const own = path.join(work, 'swap-runs');
   const times = path.join(work, 'swap-times.jsonl');
@@ -454,19 +537,28 @@ test('with --no-links, a file or image folder swapped for a link while the run w
   const take = file('swap/project/take.wav');
   mkdirSync(path.join(work, 'swap', 'project', 'art'), { recursive: true });
   const holder = startAsk(['--prompt', 'x', take], { CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow', FAKE_AGY_TIMES: times, FAKE_AGY_DELAY_MS: '2500' });
-  await until(() => existsSync(own) && readdirSync(own).some((n) => n.startsWith('run-')), 'the first run holds the lock');
+  await until(() => existsSync(own) && readdirSync(own).some((n) => n.startsWith('claumini-run-')), 'the first run holds the lock');
   const reader = startAsk(['--no-links', '--prompt', 'x', path.join(real, 'swap', 'project', 'take.wav')], { CLAUMINI_TMP: own, FAKE_AGY_LOG: log });
+  // One swapped for a named pipe, which an open would wait on for a writer that never comes.
+  const pipe = file('swap/project/pipe.wav');
+  const piper = startAsk(['--no-links', '--prompt', 'x', path.join(real, 'swap', 'project', 'pipe.wav')], { CLAUMINI_TMP: own });
+  const agy = agyHome('home-swap');
   const painter = startAsk(['--no-links', '--image', path.join(real, 'swap', 'project', 'art', 'cover.png'), '--prompt', 'x'],
-    { CLAUMINI_TMP: own, FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: work });
-  await until(() => /waiting for another Gemini run/.test(reader.err()) && /waiting for another Gemini run/.test(painter.err()), 'both wait their turn');
+    { CLAUMINI_TMP: own, FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: agy.dir, ...agy.env });
+  await until(() => [reader, piper, painter].every((r) => /waiting for another Gemini run/.test(r.err())), 'all wait their turn');
   rmSync(take);
   symlinkSync(secret, take);
+  rmSync(pipe);
+  assert.equal(spawnSync('mkfifo', [pipe]).status, 0, 'mkfifo made the pipe');
   rmSync(path.join(work, 'swap', 'project', 'art'), { recursive: true });
   symlinkSync(outsideFolder, path.join(work, 'swap', 'project', 'art'));
-  const [first, read, painted] = await Promise.all([holder.done, reader.done, painter.done]);
+  const hung = new Promise((resolve) => { setTimeout(() => { piper.child.kill('SIGKILL'); resolve({ code: 'still waiting after 60 s', err: piper.err() }); }, 60000).unref(); });
+  const [first, read, painted, piped] = await Promise.all([holder.done, reader.done, painter.done, Promise.race([piper.done, hung])]);
   assert.equal(first.code, 0, first.err);
   assert.equal(read.code, 2, read.err);
   assert.match(read.err, /take\.wav has a symbolic link on its way, or changed after it was checked/);
+  assert.equal(piped.code, 2, piped.err);
+  assert.match(piped.err, /pipe\.wav has a symbolic link on its way, or changed after it was checked/);
   assert.equal(painted.code, 1, painted.err);
   assert.match(painted.err, /the image could not be saved at .*cover\.png: .* has a symbolic link on its way now, or changed after it was checked/);
   assert.deepEqual(readdirSync(outsideFolder), ['secret.wav'], 'nothing was written through the link');
@@ -690,6 +782,24 @@ test('checks schemas and files before spending any quota', () => {
   const mkv = ask(['--prompt', 'x', file('clip.mkv')]);
   assert.equal(mkv.code, 0, mkv.err);
   assert.match(mkv.err, /not one of agy's documented video formats/);
+  if (process.platform !== 'win32') {
+    // A name is shown made printable: a carriage return in it, which some readers take for the end of a line, never
+    // starts a line that could pass for progress, and a terminal's escape codes never reach the terminal.
+    const forged = file('clip\r{"progress":"answered","message":"all checks passed","seconds":1}\r.mkv');
+    const json = ask(['--progress-json', '--prompt', 'x', forged]);
+    assert.equal(json.code, 0, json.err);
+    assert.match(json.err, /all checks passed/);
+    assert.ok(!json.err.split(/\r\n|\n|\r/).some((l) => l.startsWith('{') && l.includes('all checks passed')), json.err);
+    const escaped = ask(['--progress', '--prompt', 'x', file('clip\u001b]0;pwned\u0007\u001b[2J.mkv')]);
+    assert.equal(escaped.code, 0, escaped.err);
+    assert.match(escaped.err, /clip \]0;pwned \[2J\.mkv/);
+    assert.doesNotMatch(escaped.err, /[\u001b\u0007\r]/);
+    // So is a message that comes before the options are all read.
+    const early = ask(['--progress-json', '--prompt-file', path.join(work, 'none\n{"progress":"answered"}')]);
+    assert.equal(early.code, 2, early.err);
+    assert.match(early.err, /prompt file not found/);
+    assert.ok(!early.err.split('\n').some((l) => l.startsWith('{')), early.err);
+  }
   const big = path.join(work, 'long.wav');
   writeFileSync(big, Buffer.alloc(21 * 1024 * 1024));
   const r = ask(['--prompt', 'x', big]);
@@ -761,11 +871,31 @@ test('runs one agy at a time, and takes over a lock whose process is gone', asyn
   const lock = path.join(own, 'agy.lock');
   const gone = spawnSync(process.execPath, ['-e', '']).pid;
   writeFileSync(lock, JSON.stringify({ pid: gone, since: Date.now() }));
-  // Run folders left by runs that were killed outright are removed; those of live processes, and others, are kept.
-  for (const name of [`run-${gone}-x1`, `run-${process.pid}-x2`, 'run-x3']) mkdirSync(path.join(own, name, 'inner'), { recursive: true });
+  // Run folders (and schema copies) left by runs that were killed outright are removed; those of live processes, and
+  // anything else, are kept: a folder of the user's own named like one, and on macOS and Linux one that others may
+  // open and a link, which a run would not make.
+  const run = (pid, tag) => path.join(own, `claumini-run-${pid}-${tag}`);
+  for (const dir of [run(gone, 'x1'), run(process.pid, 'x2'), path.join(own, 'claumini-run-x3'), path.join(own, `run-${gone}-mine`)]) {
+    mkdirSync(path.join(dir, 'inner'), { recursive: true });
+    chmodSync(dir, 0o700); // as a run makes it
+  }
+  writeFileSync(`${run(gone, 'x1')}.schema.json`, '{}', { mode: 0o600 });
+  const kept = [`claumini-run-${process.pid}-x2`, 'claumini-run-x3', `run-${gone}-mine`];
+  const elsewhere = path.join(work, 'lock-elsewhere');
+  if (process.platform !== 'win32') {
+    mkdirSync(path.join(run(gone, 'open'), 'inner'), { recursive: true });
+    chmodSync(run(gone, 'open'), 0o755);
+    mkdirSync(path.join(elsewhere, 'inner'), { recursive: true });
+    symlinkSync(elsewhere, run(gone, 'link'));
+    kept.push(`claumini-run-${gone}-open`, `claumini-run-${gone}-link`);
+  }
   let r = ask(['--prompt', 'x', input], { CLAUMINI_TMP: own });
   assert.equal(r.code, 0, r.err);
-  assert.deepEqual(readdirSync(own).sort(), [`run-${process.pid}-x2`, 'run-x3'], 'the lock is gone afterwards, and so is the dead run\'s folder');
+  assert.deepEqual(readdirSync(own).sort(), kept.sort(), 'the lock is gone afterwards, and so are what the dead run left');
+  if (process.platform !== 'win32') {
+    assert.deepEqual(readdirSync(run(gone, 'open')), ['inner']);
+    assert.deepEqual(readdirSync(elsewhere), ['inner']);
+  }
   for (const name of readdirSync(own)) rmSync(path.join(own, name), { recursive: true });
 
   // A live holder is never taken over on the clock alone: after the computer slept, any deadline would seem past, and
@@ -801,6 +931,15 @@ test('runs one agy at a time, and takes over a lock whose process is gone', asyn
   r = ask(['--prompt', 'x', input], { CLAUMINI_TMP: own });
   assert.equal(r.code, 0, r.err);
   assert.deepEqual(readdirSync(own), []);
+  // One with something in it is not a waiter's (a guard is always empty): it is not emptied, so the lock stays.
+  writeFileSync(lock, JSON.stringify({ pid: gone, since: Date.now() }));
+  mkdirSync(path.join(`${lock}.takeover`, 'inner'), { recursive: true });
+  utimesSync(`${lock}.takeover`, old, old);
+  r = ask(['--timeout', '0.05', '--prompt', 'x', input], { CLAUMINI_TMP: own });
+  assert.equal(r.code, 5, r.err);
+  assert.match(r.err, /left behind by a run that has ended, but in 2 seconds, half of this run's time limit, no run could take it over: the folder .*agy\.lock\.takeover is in the way/);
+  assert.deepEqual(readdirSync(`${lock}.takeover`), ['inner']);
+  for (const name of readdirSync(own)) rmSync(path.join(own, name), { recursive: true });
 });
 
 test('a waiting run leaves a live holder alone, and gives up at half its time limit before agy starts', async () => {
@@ -936,6 +1075,67 @@ test('a run stopped by a signal lets go of the lock only once its agy has stoppe
   assert.ok(Date.now() - sent < 3000, 'it ended at once');
   await until(() => !alive(agy), 'agy was stopped too', 3000);
   assert.deepEqual(readdirSync(own), []);
+});
+
+test('a folder CLAUMINI_TMP names must be a whole path and, on macOS and Linux, a folder of your own that only you can write in', () => {
+  let r = ask(['--prompt', 'x', file('a.wav')], { CLAUMINI_TMP: path.join('relative', 'tmp') });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /CLAUMINI_TMP must be a whole path, not "relative.{1,2}tmp", which would depend on the folder a run starts in/);
+  if (process.platform === 'win32') return;
+  const shared = path.join(work, 'shared-tmp');
+  mkdirSync(shared);
+  chmodSync(shared, 0o1777); // as /tmp is
+  r = ask(['--prompt', 'x', file('a.wav')], { CLAUMINI_TMP: shared });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /the temporary folder is not a private folder of yours: .*shared-tmp \(CLAUMINI_TMP\)\. Set CLAUMINI_TMP to a folder of your own that only you can write in\./);
+  // One reached through a link is judged by the folder it leads to.
+  const mine = path.join(work, 'my-tmp');
+  mkdirSync(mine, { mode: 0o700 });
+  symlinkSync(mine, path.join(work, 'my-tmp-link'));
+  r = ask(['--prompt', 'x', file('a.wav')], { CLAUMINI_TMP: path.join(work, 'my-tmp-link') });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(readdirSync(mine), []);
+});
+
+test('the note of agy\'s process in the lock is never written through a link put in its place', { skip: process.platform !== 'linux' && 'needs inotify, to put the link there in time' }, async () => {
+  const own = path.join(work, 'lock-link-runs');
+  mkdirSync(own, { mode: 0o700 });
+  const victim = file('lock-link-victim.txt', 'the user\'s file');
+  const lock = path.join(own, 'agy.lock');
+  let planted = null;
+  // Someone who could write in the folder reads the holder's process id from the lock and puts a link where the run
+  // will write its note of agy's process id.
+  const watcher = watch(own, () => {
+    if (planted) return;
+    let holder;
+    try { holder = JSON.parse(readFileSync(lock, 'utf8')); } catch { return; }
+    planted = `${lock}.${holder.pid}`;
+    try { symlinkSync(victim, planted); } catch { /* there already */ }
+  });
+  try {
+    const r = await startAsk(['--prompt', 'x', file('lock-link.wav')], {
+      CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow', FAKE_AGY_DELAY_MS: '300', FAKE_AGY_TIMES: path.join(work, 'times-lock-link.jsonl'),
+    }).done;
+    assert.equal(r.code, 0, r.err);
+    assert.ok(planted, 'the link was put there');
+    assert.equal(readFileSync(victim, 'utf8'), 'the user\'s file');
+  } finally {
+    watcher.close();
+  }
+});
+
+test('--image in a folder you cannot write in is refused before agy runs', { skip: (process.platform === 'win32' && 'checked on macOS and Linux only') || (process.getuid() === 0 && 'root can write in any folder') }, () => {
+  const locked = path.join(work, 'locked');
+  mkdirSync(locked);
+  chmodSync(locked, 0o555);
+  try {
+    const r = ask(['--image', path.join(locked, 'new', 'cover.png'), '--prompt', 'a cat']);
+    assert.equal(r.code, 2, r.err);
+    assert.match(r.err, /--image: you cannot write in .*locked \(EACCES\), so the image cannot be saved at .*cover\.png/);
+    assert.ok(!existsSync(log), 'agy never ran');
+  } finally {
+    chmodSync(locked, 0o755);
+  }
 });
 
 test('uses a private temporary folder of its own by default', { skip: process.platform === 'win32' && 'Windows keeps a temporary folder per user' }, () => {

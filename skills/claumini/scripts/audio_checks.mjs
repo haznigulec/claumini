@@ -26,7 +26,7 @@
 // often means skipped or repeated text).
 // Exit codes: 0 ok, 2 bad arguments, 3 ffmpeg not found, 1 ffmpeg failed. FFMPEG overrides the ffmpeg path.
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -47,9 +47,28 @@ class Stop extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
 
+// On Windows a program named without a folder is looked for in the current folder before PATH (by Node, and by cmd.exe),
+// so a project's own ffmpeg.exe would win over the real one. There a program is found on PATH alone, in its whole folders
+// (a relative one is the current folder again), and started by its whole path; one that is not found is not started.
+// Elsewhere the name is used as it is. `exts` are tried when it has none.
+function onPath(name, exts) {
+  if (process.platform !== 'win32' || /[\\/]/.test(name)) return name;
+  const tries = path.extname(name) ? ['', ...exts] : exts;
+  for (const dir of (process.env.PATH || '').split(';').map((d) => d.replace(/"/g, '').trim())) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    for (const ext of tries) {
+      const full = path.join(dir, name + ext);
+      try { if (statSync(full).isFile()) return full; } catch { /* not here */ }
+    }
+  }
+  return null;
+}
+
 function ffmpeg(args) {
   return new Promise((resolve) => {
-    const child = spawn(FFMPEG, args, { windowsHide: true });
+    const file = onPath(FFMPEG, ['.com', '.exe']);
+    if (!file) { resolve({ code: null, err: `${FFMPEG} was not found on PATH`, missing: true }); return; }
+    const child = spawn(file, args, { windowsHide: true });
     let err = '';
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (d) => { err += d; });

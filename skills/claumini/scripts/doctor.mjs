@@ -15,7 +15,7 @@
 // It only looks: it installs nothing, signs nothing in and starts no model turn. AGY and CLAUDE override where the two
 // tools are found, as in ask_gemini.mjs and run_claude.mjs. A stop signal ends the checks still running too.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,9 +57,10 @@ const asJson = argv.includes('--json');
 // this script does not reach; on Windows one started through cmd.exe has agy as a grandchild, which would outlive this
 // script. So stopping ends each check with everything it started, first.
 const running = new Set();
+const TASKKILL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
 function endCheck(child) {
   try {
-    if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    if (process.platform === 'win32') spawnSync(TASKKILL, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
     else process.kill(-child.pid, 'SIGKILL');
   } catch { /* gone */ }
 }
@@ -77,12 +78,29 @@ if (argv.includes('--stop-on-stdin-close')) {
   if (typeof process.stdin.unref === 'function') process.stdin.unref();
 }
 
+// On Windows a program named without a folder is looked for in the current folder before PATH (by Node, and by cmd.exe),
+// so a project's own agy.exe or agy.cmd would win over the real one. There a program is found on PATH alone, in its whole folders
+// (a relative one is the current folder again), and started by its whole path; one that is not found is not started.
+// Elsewhere the name is used as it is. `exts` are tried when it has none.
+function onPath(name, exts) {
+  if (process.platform !== 'win32' || /[\\/]/.test(name)) return name;
+  const tries = path.extname(name) ? ['', ...exts] : exts;
+  for (const dir of (process.env.PATH || '').split(';').map((d) => d.replace(/"/g, '').trim())) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    for (const ext of tries) {
+      const full = path.join(dir, name + ext);
+      try { if (statSync(full).isFile()) return full; } catch { /* not here */ }
+    }
+  }
+  return null;
+}
+
 // Only for the fixed arguments this file passes: it is no general quoting for cmd.exe.
 const winQuote = (arg) => (/^[\w\-.:\\/=@]+$/.test(arg) ? arg : `"${arg.replace(/"/g, '""')}"`);
 
 // Run a tool and capture its output. It gets no input and, on macOS and Linux, no terminal: so a tool that is not signed
 // in reports it instead of waiting for a code to be typed. On Windows, a program that is not an .exe (such as an
-// npm-installed claude.cmd) only starts through cmd.exe, which is tried when starting it directly fails.
+// npm-installed claude.cmd) only starts through cmd.exe, by its whole path (see onPath).
 function tool(cmd, args, env = process.env) {
   const start = (file, argv, shell) => new Promise((resolve) => {
     const child = spawn(file, argv, {
@@ -105,12 +123,10 @@ function tool(cmd, args, env = process.env) {
     return { ok: !r.error && r.status === 0, status: r.status, missing, text, firstLine: text.split(/\r?\n/)[0] || '' };
   };
   if (/\.[cm]?js$/i.test(cmd)) return start(process.execPath, [cmd, ...args], false).then(finish);
-  return start(cmd, args, false).then((r) => {
-    if (process.platform === 'win32' && r.error && r.error.code === 'ENOENT' && !/\.(exe|com)$/i.test(cmd)) {
-      return start([cmd, ...args].map(winQuote).join(' '), [], true);
-    }
-    return r;
-  }).then(finish);
+  const file = onPath(cmd, ['.com', '.exe', '.bat', '.cmd']);
+  if (!file) return Promise.resolve(finish({ error: Object.assign(new Error(`${cmd} was not found on PATH`), { code: 'ENOENT' }), status: null, text: '' }));
+  if (process.platform === 'win32' && !/\.(exe|com)$/i.test(file)) return start([file, ...args].map(winQuote).join(' '), [], true).then(finish);
+  return start(file, args, false).then(finish);
 }
 
 const version = (text) => (String(text).match(/(\d+)\.(\d+)\.(\d+)/) || []).slice(1).map(Number);

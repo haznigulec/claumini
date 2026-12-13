@@ -34,7 +34,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import {
   closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync,
-  realpathSync, rmSync, statSync, writeFileSync,
+  realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -168,6 +168,8 @@ function writeLine(value) {
   if (!closing) process.stdout.write(`${JSON.stringify(value)}\n`);
 }
 const send = (m) => writeLine(message(m));
+// A value from the client, as text: itself when it is text, else its JSON (String() throws on one such as {"toString": 1}).
+const shown = (v) => (typeof v === 'string' ? v : JSON.stringify(v) ?? String(v));
 let client = { capabilities: {} };
 const calls = new Map(); // id of a tools/call -> {cancelled, stop, done}
 const asked = new Map(); // id of a request this server sent -> what handles the client's answer, whenever it comes
@@ -185,16 +187,24 @@ function receive(line) {
   try { parsed = JSON.parse(line); } catch { return send({ error: { code: -32700, message: 'Parse error: a line that is not JSON' } }); }
   if (Array.isArray(parsed)) {
     if (!parsed.length) return send({ error: { code: -32600, message: 'Invalid Request: an empty batch' } });
-    Promise.all(parsed.map(handle)).then((answers) => {
+    Promise.all(parsed.map(handleSafely)).then((answers) => {
       const out = answers.filter(Boolean).map(message);
       if (out.length) writeLine(out);
     });
     return undefined;
   }
-  const answer = handle(parsed);
+  const answer = handleSafely(parsed);
   if (answer && typeof answer.then === 'function') answer.then((a) => { if (a) send(a); });
   else if (answer) send(answer);
   return undefined;
+}
+
+// Should handling a message fail in a way not foreseen, a request gets an error answer and the session goes on.
+function handleSafely(m) {
+  try { return handle(m); } catch (e) {
+    const isRequest = m && typeof m === 'object' && typeof m.method === 'string' && (typeof m.id === 'string' || typeof m.id === 'number');
+    return isRequest ? { id: m.id, error: { code: -32603, message: `Internal error: ${e instanceof Error ? e.message : 'unknown'}` } } : null;
+  }
 }
 
 // What a message calls for: the answer (or a promise of it, for a tool call), or null when none is due.
@@ -258,7 +268,8 @@ function askForRoots() {
           roots = null;
           rootsError = `the client could not list its roots (${first(clean((reply.error && reply.error.message) || 'no list'), 200)})`;
         } else {
-          roots = list.map((r) => (r && typeof r.uri === 'string' ? r.uri : String(r && r.uri)));
+          // A uri that is not text is kept as its JSON, which is no file: URL, so it is a root that cannot be used.
+          roots = list.map((r) => shown(r && r.uri));
           rootsError = null;
         }
       }
@@ -369,6 +380,22 @@ function fullPath(p, at, what) {
   return path.resolve(at.folders.length ? at.folders[0].real : path.dirname(at.files[0].real), p.trim());
 }
 
+// A name its folder does not list as written can be another name for an entry it does list: on FAT, NTFS and SMB
+// volumes a short name such as ENV~1 opens .env. Windows gives such a path's real path with .env in it, but other
+// systems keep the name as written, so the name is judged as the entry it opens: one that is hidden is refused.
+function aliasOfHidden(dir, name, st) {
+  let names;
+  try { names = readdirSync(dir); } catch { return false; }
+  if (names.includes(name)) return false;
+  return names.some((n) => {
+    if (!n.startsWith('.')) return false;
+    try {
+      const o = lstatSync(path.join(dir, n), { bigint: true });
+      return o.dev === st.dev && o.ino === st.ino;
+    } catch { return false; }
+  });
+}
+
 // Where `full` really leads, found one name at a time from the folder it is in by its name. A link counts by where it
 // points, judged by that name before it is followed: a link out of the folders, or into a hidden name, is refused and
 // never followed. Nothing outside the folders is touched. Returns the path walked so far, which exists, and the names
@@ -382,11 +409,12 @@ function walk(full, at, what, how) {
   for (let links = 0; parts.length;) {
     const next = path.join(current, parts[0]);
     let st;
-    try { st = lstatSync(next); } catch (e) {
+    try { st = lstatSync(next, { bigint: true }); } catch (e) {
       if (e.code === 'ENOENT') return { existing: current, rest: parts };
       if (e.code === 'ENOTDIR') throw new CallError(`${what} ${full}: ${current} is not a folder`);
       throw new CallError(`${what} ${full} cannot be read (${e.code})`);
     }
+    if (aliasOfHidden(current, parts[0], st)) throw hiddenError(what, full);
     parts.shift();
     if (st.isSymbolicLink()) {
       if (++links > 40) throw new CallError(`${what} ${full}: too many links on the way`);
@@ -426,16 +454,17 @@ function allowedFile(p, at, what) {
   if (!st.isFile()) throw new CallError(`${what} is not a file: ${full}`);
   return target;
 }
-// Where a new file may go: in a folder (not a file root), and not a folder itself. The folder it goes in is found as
-// above; its own name is kept as given, so that something already there by that name (a link too) is a name taken, and
-// the new file goes beside it with -2, -3, ...
+// Where a new file may go: in a folder (not a file root), and not a folder itself, nor a path that ends with a separator,
+// . or .. (a folder, made yet or not). The folder it goes in is found as above; its own name is kept as given, so that
+// something already there by that name (a link too) is a name taken, and the new file goes beside it with -2, -3, ...
 function allowedTarget(p, at, what) {
   const full = fullPath(p, at, what);
   const how = { filesToo: false };
   const start = byName(full, at, how);
   if (!start) throw outside(what, full, at);
-  const isFolder = () => new CallError(`${what} ${full} is a folder: give the path of the image file to make, such as assets/cover.jpg`);
-  if (!start.parts.length) throw isFolder();
+  const isFolder = () => new CallError(`${what} ${full} names a folder: give the path of the image file to make, such as assets/cover.jpg`);
+  const lastName = p.trim().split(process.platform === 'win32' ? /[\\/]/ : '/').pop();
+  if (!start.parts.length || ['', '.', '..'].includes(lastName)) throw isFolder();
   if (isHidden(start.parts)) throw hiddenError(what, full);
   const walked = walk(path.dirname(full), at, what, how);
   const { target: dir } = settle(walked, at, what, full, how);
@@ -491,9 +520,11 @@ const progressOf = (line) => {
   } catch { return null; }
 };
 const ended = (child) => child.exitCode !== null || child.signalCode !== null;
+// By its whole path: a program named alone is looked for in the current folder first on Windows.
+const TASKKILL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
 function endNow(child) {
   if (ended(child)) return;
-  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+  if (process.platform === 'win32') spawnSync(TASKKILL, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
   else { try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* gone */ } } }
 }
 
@@ -559,7 +590,7 @@ const lastLine = (out) => {
 const plainLines = (err) => err.split('\n').map((l) => l.replace(/\r$/, '')).filter((l) => !progressOf(l)).map((l) => l.trim()).filter(Boolean);
 const warningsIn = (err) => plainLines(err).filter((l) => l.startsWith('warning: '));
 // Text as a client may show it in a terminal: no control characters but line breaks and tabs, no text direction overrides.
-const clean = (s) => String(s).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ');
+const clean = (s) => shown(s).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ');
 const text = (t) => ({ type: 'text', text: clean(t) });
 const failure = (why) => ({ content: [text(why)], isError: true });
 // What to do after the exit codes that need the user, for clients that never read the skill.
@@ -605,14 +636,25 @@ function checkOptions(a, cli) {
 // other users of the machine can see while it runs. The file's folder goes when the call ends, or when this server
 // exits however it does; one left by a server that was killed outright goes when the next one starts (its name holds
 // the process id).
+// A folder is removed by removing the files this server puts in it and then the folder, never by recursion, and the
+// next server removes only folders of this user's own that no one else can open: on a shared /tmp another user can
+// make a folder of such a name, and a link swapped in while a recursive removal ran would lead it to files elsewhere.
 const PRIVATE = `claumini-mcp-${process.pid}-`;
+const PRIVATE_FILES = ['request.txt', 'schema.json'];
 const privateFolders = new Set();
-const removeFolder = (dir) => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* gone, or not ours */ } };
+const removeFolder = (dir) => {
+  for (const name of PRIVATE_FILES) { try { unlinkSync(path.join(dir, name)); } catch { /* not there */ } }
+  try { rmdirSync(dir); } catch { /* gone, or holds something else */ }
+};
 process.on('exit', () => { for (const dir of privateFolders) removeFolder(dir); });
+// Windows gives a folder no owner or mode here, and its temporary folder is the user's own.
+const ownPrivate = (st) => st.isDirectory() && (process.platform === 'win32' || (st.uid === process.getuid() && (st.mode & 0o077) === 0));
 try {
   for (const name of readdirSync(os.tmpdir())) {
     const owner = Number((/^claumini-mcp-(\d+)-/.exec(name) || [])[1]);
-    if (owner && owner !== process.pid && !alive(owner)) removeFolder(path.join(os.tmpdir(), name));
+    if (!owner || owner === process.pid || alive(owner)) continue;
+    const dir = path.join(os.tmpdir(), name);
+    try { if (ownPrivate(lstatSync(dir))) removeFolder(dir); } catch { /* gone */ }
   }
 } catch { /* nothing to look at */ }
 async function withPrivateFiles(files, run) {
@@ -682,10 +724,12 @@ const mimeOf = (b) => (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff ? 'image/
     : b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP' ? 'image/webp'
       : b.toString('latin1', 0, 4) === 'GIF8' ? 'image/gif' : null);
 // The new image, read back to show it: only in the folder the call was checked for. As ask_gemini.mjs does with
-// --no-links, it is opened from inside that folder, by its name alone and with no link followed, once the folder this
-// server is then in proves to be that one (so on macOS and Linux a folder on the way swapped for a link at any moment is
-// not followed), and its path is checked again by name before and after it is read (all that Windows can check). This
-// runs without a pause, so no other call sees the change of folder. Returns the bytes, or why there are none.
+// --no-links, on macOS and Linux it is opened from inside that folder, by its name alone, following no link and never
+// waiting on a pipe, once the folder this server is then in proves to be that one (so a folder on the way swapped for a
+// link at any moment is not followed); this runs without a pause, so no other call sees the change of folder, and the
+// server then goes back to the folder it holds (Node remembers the name that folder had at the start). On Windows,
+// which looks every path up by its name again, the folder is checked by name and the file opened by its whole path.
+// Either way its path is checked again by name before and after it is read. Returns the bytes, or why there are none.
 const here = () => { try { return real('.'); } catch { return null; } };
 function sameFile(fd, file) {
   const opened = fstatSync(fd, { bigint: true });
@@ -696,15 +740,23 @@ function sameFile(fd, file) {
 function readImage(file, target) {
   const dir = path.dirname(target);
   if (path.dirname(file) !== dir) return { why: 'it is not in the folder the call named' };
-  let back = null;
-  try { back = process.cwd(); } catch { return { why: 'the folder this server runs in is gone' }; }
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0);
   let fd = null;
-  try {
-    try { process.chdir(dir); } catch (e) { return { why: `its folder could not be opened (${e.code})` }; }
-    if (here() !== dir) return { why: 'it was changed after it was saved' };
-    try { fd = openSync(path.basename(file), constants.O_RDONLY | (constants.O_NOFOLLOW || 0)); } catch (e) { return { why: `it could not be opened (${e.code})` }; }
-  } finally {
-    try { process.chdir(back); } catch { /* gone meanwhile */ }
+  if (process.platform === 'win32') {
+    let same = false;
+    try { same = real(dir) === dir; } catch { /* gone */ }
+    if (!same) return { why: 'it was changed after it was saved' };
+    try { fd = openSync(file, flags); } catch (e) { return { why: `it could not be opened (${e.code})` }; }
+  } else {
+    const back = here();
+    if (!back) return { why: 'the folder this server runs in is gone' };
+    try {
+      try { process.chdir(dir); } catch (e) { return { why: `its folder could not be opened (${e.code})` }; }
+      if (here() !== dir) return { why: 'it was changed after it was saved' };
+      try { fd = openSync(path.basename(file), flags); } catch (e) { return { why: `it could not be opened (${e.code})` }; }
+    } finally {
+      try { process.chdir(back); } catch { /* gone meanwhile */ }
+    }
   }
   try {
     if (!sameFile(fd, file)) return { why: 'it was changed after it was saved' };
@@ -751,7 +803,7 @@ async function checkSetup(call) {
 const HANDLERS = { ask_gemini: askGemini, generate_image: generateImage, check_setup: checkSetup };
 function toolCall(id, params) {
   const tool = TOOLS.find((t) => t.name === params.name);
-  if (!tool) return { id, error: { code: -32602, message: `Unknown tool: ${params.name}` } };
+  if (!tool) return { id, error: { code: -32602, message: `Unknown tool: ${shown(params.name)}` } };
   if (calls.size >= MAX_CALLS) {
     return { id, result: failure(`${MAX_CALLS} calls are already running or waiting; wait for one to finish. Only one Gemini run happens at a time.`) };
   }

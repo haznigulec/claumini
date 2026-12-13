@@ -8,6 +8,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BILLED, billedEnv, NEWER_SWITCH } from './billing.mjs';
+import { planted } from './planted.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DOCTOR = path.join(HERE, '../skills/claumini/scripts/doctor.mjs');
@@ -183,6 +184,17 @@ test('ends the checks it started when it is stopped: by its input closing (--sto
     assert.deepEqual(await exited, { code: how === 'SIGINT' ? 130 : 143, signal: null }, how);
     await until(() => !alive(agy), `the check has stopped (${how})`);
   }
+});
+
+test('on Windows, starts the tools only from PATH, never from the folder it runs in', { skip: process.platform !== 'win32' && 'only Windows looks in the current folder first' }, () => {
+  const { folder, mark, env } = planted(work);
+  const home = path.join(work, 'planted-home');
+  mkdirSync(home, { recursive: true });
+  const r = spawnSync(process.execPath, [DOCTOR, '--json'], { cwd: folder, encoding: 'utf8', env: { ...env, HOME: home, USERPROFILE: home } });
+  const report = JSON.parse(r.stdout);
+  const agy = report.checks.find((c) => c.name === 'Antigravity CLI (agy) installed');
+  assert.equal(agy.ok, false, JSON.stringify(report, null, 2));
+  assert.ok(!existsSync(mark), `a planted program ran: ${existsSync(mark) ? readFileSync(mark, 'utf8') : ''}`);
 });
 
 test('prints its notes for --help and rejects unknown options', () => {

@@ -3,7 +3,10 @@
 //   node --test test/mcp_server.test.mjs
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync,
+  watch, writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -47,6 +50,10 @@ const runFolders = () => readdirSync(runs);
 const privateFolders = () => readdirSync(tmp).filter((name) => name.startsWith('claumini-mcp-'));
 const escapeRe = (t) => t.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
 const links = process.platform === 'win32' ? 'symbolic links need extra rights on Windows' : false;
+// agy's folder for this run's conversation (conv-123, as the fake says): ask_gemini.mjs, run with --no-links, takes an
+// image only from agy's own folders, so the fake saves its pictures there.
+const agyImages = path.join(home, '.gemini', 'antigravity-cli', 'brain', 'conv-123');
+mkdirSync(agyImages, { recursive: true });
 
 // The server and a client for it. Every line the server prints must be a protocol message (`junk` collects the rest).
 function serve({ args = ['--folder', project], cwd = work, env = {}, capabilities = {}, onRequest = null } = {}) {
@@ -341,9 +348,7 @@ test('follows a link that stays in the folders, and refuses one that leads out o
   await s.close();
 
   // An image: a link at its name is a name taken, and a folder link out of the project is refused.
-  const images = path.join(work, 'agy-images-links');
-  mkdirSync(images, { recursive: true });
-  const painter = serve({ env: { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: images, FAKE_IMAGE_BYTES: 'jpeg' } });
+  const painter = serve({ env: { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: agyImages, FAKE_IMAGE_BYTES: 'jpeg' } });
   await painter.start();
   symlinkSync(path.join(work, 'drawn-outside.jpg'), path.join(project, 'linked', 'cover.jpg'));
   const drawn = await painter.call('generate_image', { prompt: 'x', path: 'linked/cover.jpg' });
@@ -388,15 +393,18 @@ test('generate_image needs the path of a file: a folder is refused, and nothing 
   mkdirSync(path.join(project, 'assets'), { recursive: true });
   const s = serve({ env: { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: work } });
   await s.start();
-  for (const target of ['.', project, 'assets/..', 'assets', `assets${path.sep}`, path.join(project, 'assets')]) {
+  // A path that ends with a separator, . or .. names a folder too, whether it is there yet or not.
+  for (const target of ['.', project, 'assets/..', 'assets', `assets${path.sep}`, path.join(project, 'assets'), 'assets/thumbnails/',
+    `assets${path.sep}thumbnails${path.sep}`, 'assets/thumbnails/.', 'assets/thumbnails/new/..']) {
     rmSync(log, { force: true });
     const reply = await s.call('generate_image', { prompt: 'x', path: target });
     assert.equal(reply.result.isError, true, target);
-    assert.match(texts(reply)[0], /is a folder: give the path of the image file to make, such as assets\/cover\.jpg$/, target);
+    assert.match(texts(reply)[0], /names a folder: give the path of the image file to make, such as assets\/cover\.jpg$/, target);
     assert.ok(!existsSync(log), `agy was not called for ${target}`);
   }
   assert.deepEqual(readdirSync(work).filter((n) => /^project\./.test(n)), [], 'nothing beside the project folder');
   assert.deepEqual(readdirSync(project).filter((n) => /^assets\./.test(n)), []);
+  assert.deepEqual(readdirSync(path.join(project, 'assets')).filter((n) => n.startsWith('thumbnails')), [], 'no folder, nothing beside it');
   file('assets/take.wav');
   for (const target of ['assets/take.wav/cover.jpg', 'assets/take.wav/new/cover.jpg']) {
     rmSync(log, { force: true });
@@ -659,6 +667,44 @@ test('a server that is killed outright leaves no agy and no copies behind', asyn
   await next.close();
 });
 
+test('a server removes only folders that a server of this user left, and in them only the files it puts there', async () => {
+  const ended = spawnSync(process.execPath, ['-e', '']).pid; // a process that is no longer running
+  const left = (tag) => path.join(tmp, `claumini-mcp-${ended}-${tag}`);
+  const folder = (tag, names) => {
+    mkdirSync(left(tag));
+    chmodSync(left(tag), 0o700);
+    for (const name of names) writeFileSync(path.join(left(tag), name), 'x');
+  };
+  folder('plain', ['request.txt', 'schema.json']); // as a server killed outright leaves it
+  folder('more', ['request.txt', 'notes.txt']); // with more in it than a server puts there
+  mkdirSync(path.join(left('more'), 'sub'));
+  writeFileSync(path.join(left('more'), 'sub', 'request.txt'), 'x');
+  const posix = process.platform !== 'win32';
+  const elsewhere = path.join(work, 'sweep-elsewhere');
+  if (posix) {
+    folder('open', ['request.txt']);
+    chmodSync(left('open'), 0o755); // a folder others may open: not one a server made
+    mkdirSync(elsewhere);
+    writeFileSync(path.join(elsewhere, 'request.txt'), 'keep');
+    symlinkSync(elsewhere, left('link')); // a link under the name of a private folder
+  }
+  try {
+    const s = serve();
+    await s.start();
+    assert.equal(existsSync(left('plain')), false, 'a folder as a server leaves it is removed');
+    assert.deepEqual(readdirSync(left('more')).sort(), ['notes.txt', 'sub'], 'only the files a server puts there are removed');
+    assert.deepEqual(readdirSync(path.join(left('more'), 'sub')), ['request.txt'], 'and nothing in a folder below');
+    if (posix) {
+      assert.deepEqual(readdirSync(left('open')), ['request.txt'], 'a folder others may open is left as it is');
+      assert.equal(lstatSync(left('link')).isSymbolicLink(), true, 'a link is left as it is');
+      assert.deepEqual(readdirSync(elsewhere), ['request.txt'], 'and so is what it leads to');
+    }
+    await s.close();
+  } finally {
+    for (const tag of ['plain', 'more', 'open', 'link']) rmSync(left(tag), { recursive: true, force: true });
+  }
+});
+
 test('a run that fails is an error that says why, with what Gemini had written marked unfinished', async () => {
   file('a.wav');
   const crash = serve({ env: { FAKE_AGY_MODE: 'stream-crash' } });
@@ -696,8 +742,7 @@ test('takes out what a terminal would act on, in answers, records and unfinished
 });
 
 test('makes an image in the project, never over a file, and can show it', async () => {
-  const images = path.join(work, 'agy-images');
-  mkdirSync(images, { recursive: true });
+  const images = agyImages;
   const s = serve({ env: { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: images, FAKE_IMAGE_BYTES: 'jpeg' } });
   await s.start();
   const reply = await s.call('generate_image', { prompt: 'An orange cat reading', path: 'assets/new/cover.png', include_image: true }, { progressToken: 7 });
@@ -736,6 +781,101 @@ test('makes an image in the project, never over a file, and can show it', async 
   const next = await started.call('generate_image', { prompt: 'x', path: 'top.jpg' });
   assert.match(texts(next)[0], new RegExp(`^Saved the image at ${escapeRe(path.join(project, 'top.jpg'))}\\.`));
   await started.close();
+});
+
+test('showing an image leaves the server in the folder it holds, even one renamed meanwhile', { skip: !existsSync('/proc/self/cwd') && 'needs /proc to see where a process is' }, async () => {
+  const start = path.join(work, 'start-here');
+  mkdirSync(start, { recursive: true });
+  const s = serve({ cwd: start, env: { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: agyImages, FAKE_IMAGE_BYTES: 'jpeg' } });
+  await s.start();
+  // Node remembers the name the folder had at the start; the server must go back to the folder itself.
+  const renamed = path.join(work, 'start-renamed');
+  renameSync(start, renamed);
+  const shown = await s.call('generate_image', { prompt: 'x', path: 'assets/stay/cover.jpg', include_image: true });
+  assert.ok(shown.result.content.some((c) => c.type === 'image'), JSON.stringify(shown.result));
+  assert.equal(readlinkSync(`/proc/${s.child.pid}/cwd`), renamed);
+  await s.close();
+});
+
+test('an image swapped for a named pipe before it is shown is refused at once, and the server goes on', { skip: process.platform !== 'linux' && 'needs inotify, to swap the image the moment it is made' }, async () => {
+  const folder = path.join(project, 'piped');
+  mkdirSync(folder);
+  const pipe = path.join(project, 'pipe.tmp');
+  assert.equal(spawnSync('mkfifo', [pipe]).status, 0);
+  const target = path.join(folder, 'cover.jpg');
+  let swapped = false;
+  // Someone who can write in the project puts a pipe in the image's place as soon as it is there.
+  const watcher = watch(folder, () => {
+    if (swapped) return;
+    try { if (!lstatSync(target).isFile()) return; } catch { return; }
+    renameSync(pipe, target);
+    swapped = true;
+  });
+  try {
+    const s = serve({ env: { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: agyImages, FAKE_IMAGE_BYTES: 'jpeg' } });
+    await s.start();
+    const reply = await s.call('generate_image', { prompt: 'x', path: 'piped/cover.jpg', include_image: true });
+    assert.equal(swapped, true);
+    assert.deepEqual(reply.result.content.map((c) => c.type), ['text', 'text'], JSON.stringify(reply.result));
+    assert.equal(texts(reply)[1], 'The image is not included here: it was changed after it was saved.');
+    assert.deepEqual((await s.request('ping')).result, {});
+    await s.close();
+  } finally {
+    watcher.close();
+    rmSync(folder, { recursive: true, force: true });
+    rmSync(pipe, { force: true });
+  }
+});
+
+test('a link at the image\'s name is a name taken, even one to a folder: the image goes beside it', { skip: links }, async () => {
+  const gallery = path.join(project, 'shelf', 'gallery');
+  mkdirSync(gallery, { recursive: true });
+  symlinkSync(gallery, path.join(project, 'shelf', 'latest.jpg'));
+  const s = serve({ env: { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: agyImages, FAKE_IMAGE_BYTES: 'jpeg' } });
+  await s.start();
+  const reply = await s.call('generate_image', { prompt: 'x', path: 'shelf/latest.jpg' });
+  assert.equal(reply.result.isError, undefined, JSON.stringify(reply.result));
+  assert.match(texts(reply)[0], new RegExp(`^Saved the image at ${escapeRe(path.join(project, 'shelf', 'latest-2.jpg'))}\\.`));
+  assert.deepEqual(readdirSync(gallery), [], 'nothing went into the folder the link leads to');
+  await s.close();
+});
+
+test('generate_image takes only an image agy made in its own folders, never a file the reply names in the project', async () => {
+  // A home of its own, so no picture of another test's can turn up in agy's folders.
+  const own = path.join(work, 'home-planted');
+  mkdirSync(own, { recursive: true });
+  // The reply names a picture someone put in the project, new enough to pass for this run's.
+  const planted = path.join(project, 'incoming');
+  mkdirSync(planted, { recursive: true });
+  const s = serve({ env: { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: planted, FAKE_IMAGE_BYTES: 'jpeg', HOME: own, USERPROFILE: own } });
+  await s.start();
+  const reply = await s.call('generate_image', { prompt: 'x', path: 'art/planted.jpg', include_image: true });
+  assert.equal(reply.result.isError, true, JSON.stringify(reply.result));
+  assert.match(texts(reply)[0], /no new image came back/);
+  assert.ok(!existsSync(path.join(project, 'art')), 'nothing was saved');
+  assert.equal(reply.result.content.filter((c) => c.type === 'image').length, 0);
+  await s.close();
+});
+
+test('a short name of a hidden file or folder counts as hidden (Windows makes them)', { skip: process.platform !== 'win32' && 'short names are a Windows volume\'s' }, async (t) => {
+  const dir = path.join(project, 'short');
+  mkdirSync(path.join(dir, '.media'), { recursive: true });
+  writeFileSync(path.join(dir, '.env'), 'SECRET=1');
+  writeFileSync(path.join(dir, '.media', 'clip.wav'), 'RIFF');
+  if (!existsSync(path.join(dir, 'ENV~1')) || !existsSync(path.join(dir, 'MEDIA~1'))) {
+    t.skip('this volume makes no short names');
+    return;
+  }
+  const s = serve();
+  await s.start();
+  for (const f of ['short/ENV~1', 'short/MEDIA~1/clip.wav']) {
+    rmSync(log, { force: true });
+    const reply = await s.call('ask_gemini', { prompt: 'x', files: [f] });
+    assert.equal(reply.result.isError, true, f);
+    assert.match(texts(reply)[0], /is hidden or in a hidden folder/, f);
+    assert.ok(!existsSync(log), `agy was not called for ${f}`);
+  }
+  await s.close();
 });
 
 test('check_setup gives the setup checklist', async () => {
@@ -808,6 +948,38 @@ test('takes a batch of messages, and answers it with one array once all its answ
   s.child.stdin.write('[]\n');
   await until(() => s.stray.length === 1, 'the empty batch is answered');
   assert.deepEqual(s.stray[0], { jsonrpc: '2.0', error: { code: -32600, message: 'Invalid Request: an empty batch' } });
+  await s.close();
+});
+
+test('a value that cannot be turned into text, such as {"toString": 1}, is shown as JSON, and the server goes on', async () => {
+  file('a.wav');
+  const odd = { toString: 1 };
+  let answer = { result: { roots: [{ uri: odd }] } };
+  const s = serve({
+    args: [], cwd: project, capabilities: { roots: { listChanged: true } },
+    onRequest: (m, srv) => { if (m.method === 'roots/list') srv.send({ id: m.id, ...answer }); },
+  });
+  await s.start();
+  assert.deepEqual((await s.call(odd, {})).error, { code: -32602, message: 'Unknown tool: {"toString":1}' });
+  s.child.stdin.write(`${JSON.stringify([
+    { jsonrpc: '2.0', id: 'odd-1', method: 'ping' },
+    { jsonrpc: '2.0', id: 'odd-2', method: 'tools/call', params: { name: [odd] } },
+  ])}\n`);
+  await until(() => s.batches.length === 1, 'the batch is answered');
+  assert.deepEqual(s.batches[0], [
+    { jsonrpc: '2.0', id: 'odd-1', result: {} },
+    { jsonrpc: '2.0', id: 'odd-2', error: { code: -32602, message: 'Unknown tool: [{"toString":1}]' } },
+  ]);
+  const odd1 = await s.call('ask_gemini', { prompt: 'x', files: ['a.wav'] });
+  assert.equal(odd1.result.isError, true);
+  assert.match(texts(odd1)[0], /the client's root \{"toString":1\} is not a file on this computer/);
+  answer = { error: { code: -32603, message: odd } };
+  s.send({ method: 'notifications/roots/list_changed' });
+  const odd2 = await s.call('ask_gemini', { prompt: 'x', files: ['a.wav'] });
+  assert.equal(odd2.result.isError, true);
+  assert.match(texts(odd2)[0], /the client could not list its roots \(\{"toString":1\}\)/);
+  assert.deepEqual((await s.request('ping')).result, {});
+  assert.equal(s.child.exitCode, null, 'still running');
   await s.close();
 });
 

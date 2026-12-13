@@ -14,7 +14,9 @@
 //                          --image; at most 1440, a day); agy itself gets what is left, at least half of it
 //   --keep-names           show Gemini the original file names (made safe) instead of file1, file2, ...
 //   --image <path>         generate one image and save it here (the path of a file, not of a folder, whose name and
-//                          missing folders the system can make: that is checked before agy starts)
+//                          missing folders the system can make, in a folder you can write in: that is checked before
+//                          agy starts, the last on macOS and Linux only). The image agy made is opened once, following
+//                          no link, and the copy is made from that open file.
 //   --progress             say on stderr what Gemini is doing, in short lines for a person (the default when stderr is a
 //                          terminal)
 //   --progress-json        the same for programs: one JSON object per line on stderr, {"progress": <kind>, "message":
@@ -37,6 +39,10 @@
 //                          a file is opened from inside its checked folder, by its name, following no link (on
 //                          Windows, where each path is looked up again by name, the path is checked before and after
 //                          instead, and a folder swapped for a link and back again in between can still slip through).
+//                          With --image, a link at the image's own name only counts as a name taken (it is not looked
+//                          up), and the image is taken only from agy's own folders: a path Gemini's reply names counts
+//                          only in the run folder or in this run's conversation folders under
+//                          ~/.gemini/antigravity-cli/brain, never in the project or anywhere else.
 //   -h, --help             print this help
 //
 // Every run copies the files into a fresh temporary folder as file1.<ext>, file2.<ext>, ... in the order given, and
@@ -82,12 +88,13 @@
 // pieces and no such check; and an answer that a program Gemini started printed is taken for agy's when agy's own does
 // not follow within 30 seconds. Needs Node 18.3+ and `agy` signed in (`agy login`). Set AGY to its path if it is not
 // on PATH. An AGY path ending in .js, .mjs or .cjs is run with Node (the tests use this to stand in a fake agy).
-// CLAUMINI_TMP moves the temp folders (default: a private folder of your own under the system's temporary folder).
+// CLAUMINI_TMP moves the temp folders (default: a private folder of your own under the system's temporary folder): a
+// whole path, and on macOS and Linux a folder of your own that no one else can write in, as the default one is.
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  closeSync, constants, copyFileSync, createReadStream, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync,
-  mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync,
-  writeFileSync,
+  accessSync, closeSync, constants, createReadStream, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync,
+  openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync,
+  utimesSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
@@ -104,6 +111,8 @@ const AGY = process.env.AGY || 'agy';
 const BASE = path.resolve(process.env.CLAUMINI_TMP
   || path.join(os.tmpdir(), process.platform === 'win32' ? 'claumini' : `claumini-${process.getuid()}`));
 const IMAGE = /\.(png|jpe?g|webp|gif)$/i;
+// How a file is opened to be read: never through a link at its own name, and never waiting on a pipe found there.
+const READ_ONLY = constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0);
 const AUDIO = /\.(wav|mp3|m4a|aac|flac|ogg|opus)$/i;
 // The request travels as one command-line argument: Linux allows 128 KiB (in bytes) for one argument, Windows about
 // 32,000 characters for the whole command line.
@@ -120,11 +129,20 @@ class Stop extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
 const stop = (code, message) => { throw new Stop(code, message); };
+// Text from Gemini or agy, made safe to print on a terminal: no control characters, no bidirectional overrides.
+const printable = (s) => String(s).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ');
+// The same for a message of several lines, which keeps its line breaks.
+const printableLines = (s) => String(s).split('\n').map(printable).join('\n');
 // Progress goes to stderr (see progress()): mode is off, text or json. With --progress-json a program reads stderr a line
 // at a time and takes a line that is a JSON object for progress, so no other line there starts with "{": a line of a
-// message that would (one that quotes agy or Gemini, say) is indented.
-const progressTo = { mode: 'off', last: 0 };
-const toStderr = (text) => process.stderr.write(`${progressTo.mode === 'json' ? String(text).replace(/(^|\n)\{/g, '$1  {') : text}\n`);
+// message that would (one that quotes agy or Gemini, say) is indented. Every message is made printable first, since it
+// may quote agy, Gemini or a file's name: a carriage return, which some readers take for the end of a line, or a
+// terminal's escape codes. Until the options are read, a run that may be asked for JSON progress indents such lines.
+const progressTo = { mode: process.argv.includes('--progress-json') || /^\s*json\s*$/i.test(process.env.CLAUMINI_PROGRESS || '') ? 'json' : 'off', last: 0 };
+const toStderr = (text) => {
+  const lines = printableLines(text);
+  process.stderr.write(`${progressTo.mode === 'json' ? lines.replace(/(^|\n)\{/g, '$1  {') : lines}\n`);
+};
 const warn = (message) => toStderr(`warning: ${message}`);
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
@@ -241,8 +259,8 @@ function endWith(code, why) {
   ended = true;
   cleanUp();
   const record = partialRecord(code, `stopped by ${why} before Gemini had finished`, active.watch);
-  toStderr(printableLines(`Stopped by ${why} before Gemini had finished.${record ? `\n${quoted(record)}` : ''}`
-    + `${why === STDIN_CLOSED ? '\nWith --stop-on-stdin-close, keep standard input open for as long as the answer is wanted.' : ''}`));
+  toStderr(`Stopped by ${why} before Gemini had finished.${record ? `\n${quoted(record)}` : ''}`
+    + `${why === STDIN_CLOSED ? '\nWith --stop-on-stdin-close, keep standard input open for as long as the answer is wanted.' : ''}`);
   if (record) write(record);
   exitWhenOut(code);
 }
@@ -276,9 +294,29 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]
 // After a stop, the main flow has nothing more to say: the stop ends the run (see endWith).
 const afterStop = () => (stopped ? new Promise(() => {}) : null);
 
+// On Windows a program named without a folder is looked for in the current folder before PATH (by Node, and by cmd.exe),
+// so a project's own agy.exe, or one among the copies in a run folder, would win over the real one. There a program is
+// found on PATH alone, in its whole folders (a relative one is the current folder again), and started by its whole path;
+// one that is not found is not started. Elsewhere the name is used as it is. `exts` are tried when it has none (as
+// Node does: .com, then .exe).
+function onPath(name, exts = ['.com', '.exe']) {
+  if (process.platform !== 'win32' || /[\\/]/.test(name)) return name;
+  const tries = path.extname(name) ? ['', ...exts] : exts;
+  for (const dir of (process.env.PATH || '').split(';').map((d) => d.replace(/"/g, '').trim())) {
+    if (!dir || !path.isAbsolute(dir)) continue;
+    for (const ext of tries) {
+      const full = path.join(dir, name + ext);
+      try { if (statSync(full).isFile()) return full; } catch { /* not here */ }
+    }
+  }
+  return null;
+}
+const TASKKILL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+const notFound = (name) => Object.assign(new Error(`${name} was not found on PATH`), { code: 'ENOENT' });
+
 function killTree(child, signal) {
   if (process.platform === 'win32') {
-    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill());
+    spawn(TASKKILL, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill());
     return;
   }
   try { process.kill(-child.pid, signal); } catch { try { child.kill(signal); } catch { /* already gone */ } }
@@ -302,10 +340,6 @@ const MAX_TOOLS = 20;
 const first = (s, n) => s.slice(0, /[\ud800-\udbff]/.test(s.charAt(n - 1)) ? n - 1 : n);
 const last = (s, n) => { const t = s.slice(-n); return t.length < s.length && /^[\udc00-\udfff]/.test(t) ? t.slice(1) : t; };
 const clip = (s, n = 160) => (s.length > n ? `${first(s, n - 1)}…` : s);
-// Text from Gemini or agy, made safe to print on a terminal: no control characters, no bidirectional overrides.
-const printable = (s) => String(s).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ');
-// The same for a message of several lines, which keeps its line breaks.
-const printableLines = (s) => String(s).split('\n').map(printable).join('\n');
 const warned = new Set();
 const warnOnce = (key, message) => { if (!warned.has(key)) { warned.add(key); warn(message); } };
 // agy's verdict on its run: done as asked, and not cut short (finished_reason is set only then).
@@ -444,7 +478,7 @@ function progress(kind, fields = {}) {
 // Follows agy's events one line at a time: the tools Gemini uses, the answer it has written so far, and the final
 // envelope. In json mode only the envelope comes, as one line (or, rarely, pretty-printed: parseEnvelope finds that).
 function watchAgy(dir) {
-  // Paths are shown without the run folder (file1.wav, not /tmp/claumini-501/run-123-x/file1.wav), however agy names
+  // Paths are shown without the run folder (file1.wav, not /tmp/claumini-501/claumini-run-123-x/file1.wav), however agy names
   // that folder: without symbolic links, from its own init event, as a file:// URL, or in another case on Windows and
   // macOS.
   const names = new Set([dir, real(dir)]);
@@ -617,10 +651,12 @@ function agySettings() {
 // once instead of waiting for a sign-in code on the terminal.
 function runAgy(args, cwd, minutes, onStart = () => {}) {
   const viaNode = /\.[cm]?js$/i.test(AGY);
+  const file = viaNode ? process.execPath : onPath(AGY);
   active.running = new Promise((resolve) => {
     let child;
     try {
-      child = spawn(viaNode ? process.execPath : AGY, viaNode ? [AGY, ...args] : args, {
+      if (!file) throw notFound(AGY);
+      child = spawn(file, viaNode ? [AGY, ...args] : args, {
         cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', env: agyEnv(),
       });
     } catch (e) {
@@ -801,8 +837,9 @@ let agyVersion = null;
 function olderAgy() {
   if (!agyVersion) {
     const viaNode = /\.[cm]?js$/i.test(AGY);
-    const r = spawnSync(viaNode ? process.execPath : AGY, viaNode ? [AGY, '--version'] : ['--version'],
-      { encoding: 'utf8', timeout: 15000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: agyEnv() });
+    const file = viaNode ? process.execPath : onPath(AGY);
+    const r = file ? spawnSync(file, viaNode ? [AGY, '--version'] : ['--version'],
+      { encoding: 'utf8', timeout: 15000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: agyEnv() }) : {};
     agyVersion = (String(r.stdout || '').match(/(\d+)\.(\d+)\.(\d+)/) || []).slice(1).map(Number);
   }
   const [major, minor, patch] = agyVersion;
@@ -924,29 +961,46 @@ function removeFolder(dir) {
   try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* Windows can hold a folder briefly */ }
 }
 
-// The folder for the lock and the run folders. The default one must be a private folder of this user's.
+// The folder for the lock and the run folders. On macOS and Linux it must be a folder of this user's own that no one
+// else can write in, the default one or one CLAUMINI_TMP names (where others can write, they could put a link where a
+// run is about to write a file, or a folder of their own among the runs'). CLAUMINI_TMP must be a whole path: a
+// relative one would depend on the folder a run starts in, which is the project's when the MCP server starts it.
 function base() {
-  const fail = (why) => stop(EXIT.failed, `${why}: ${BASE}. Remove it, or set CLAUMINI_TMP to a folder of your own.`);
+  const given = process.env.CLAUMINI_TMP;
+  if (given && !path.isAbsolute(given)) {
+    stop(EXIT.failed, `CLAUMINI_TMP must be a whole path, not ${JSON.stringify(given)}, which would depend on the folder a run starts in.`);
+  }
+  const fail = (why) => stop(EXIT.failed, given ? `${why}: ${BASE} (CLAUMINI_TMP). Set CLAUMINI_TMP to a folder of your own that only you can write in.`
+    : `${why}: ${BASE}. Remove it, or set CLAUMINI_TMP to a folder of your own.`);
   try { mkdirSync(BASE, { recursive: true, mode: 0o700 }); } catch (e) { fail(`could not create the temporary folder (${e.code})`); }
-  if (process.platform !== 'win32' && !process.env.CLAUMINI_TMP) {
-    const st = lstatSync(BASE);
-    if (!st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o022)) fail('the temporary folder is not a private folder of yours');
+  if (process.platform !== 'win32') {
+    // The default one by its own name, which must not be a link; one CLAUMINI_TMP names may be reached through links.
+    let st = null;
+    try { st = lstatSync(given ? realpathSync.native(BASE) : BASE); } catch { /* gone */ }
+    if (!st || !st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o022)) fail('the temporary folder is not a private folder of yours');
   }
   return BASE;
 }
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
-// A run folder is named after the process that made it. A run that was killed outright cannot remove its own folder,
-// so the next run removes the folders whose process is gone. It runs only once it holds the lock, so any agy started
-// from such a folder has finished, or was given up on as hung (removing the folder does not disturb it).
+// A run folder (and the copy of a schema beside it) is named after the process that made it, with a name of claumini's
+// own, as CLAUMINI_TMP may name a folder that holds other things. A run that was killed outright cannot remove its own
+// folder, so the next run removes the ones whose process is gone. It runs only once it holds the lock, so any agy
+// started from such a folder has finished, or was given up on as hung (removing the folder does not disturb it). Only
+// what is this user's own and private, as a run makes it, is removed: one of someone else's could have a folder in it
+// swapped for a link while it is removed, which would lead the removal elsewhere. (Windows gives no owner or mode here.)
+const ownPrivate = (st) => (st.isDirectory() || st.isFile())
+  && (process.platform === 'win32' || (st.uid === process.getuid() && (st.mode & 0o077) === 0));
 function newRunFolder() {
   const root = base();
   for (const name of readdirSync(root)) {
-    const owner = Number((/^run-(\d+)-/.exec(name) || [])[1]);
-    if (owner && owner !== process.pid && !alive(owner)) removeFolder(path.join(root, name));
+    const owner = Number((/^claumini-run-(\d+)-/.exec(name) || [])[1]);
+    if (!owner || owner === process.pid || alive(owner)) continue;
+    const dir = path.join(root, name);
+    try { if (ownPrivate(lstatSync(dir))) removeFolder(dir); } catch { /* gone */ }
   }
-  const dir = mkdtempSync(path.join(root, `run-${process.pid}-`));
+  const dir = mkdtempSync(path.join(root, `claumini-run-${process.pid}-`));
   active.cleanups.push(() => removeFolder(dir));
   return dir;
 }
@@ -987,12 +1041,13 @@ function leftBehind({ holder, mtime }, quiet) {
 
 // Remove a lock that was left behind, but only while it is the very same file: another waiter may have replaced it in
 // the meantime. One waiter at a time does this, under a guard folder (making a folder either succeeds or fails, at once).
+// The guard is always empty, so it is removed as an empty folder: one with something in it is not a waiter's, and stays.
 function removeLeftLock(lock, sig) {
   const guard = `${lock}.takeover`;
   try { mkdirSync(guard); } catch (e) {
     if (e.code !== 'EEXIST') throw e;
     // A waiter that was killed right here leaves its guard behind.
-    try { if (Date.now() - statSync(guard).mtimeMs > 30000) rmSync(guard, { recursive: true, force: true }); } catch { /* gone */ }
+    try { if (Date.now() - statSync(guard).mtimeMs > 30000) rmdirSync(guard); } catch { /* gone, or not a waiter's */ }
     return false;
   }
   try {
@@ -1000,7 +1055,7 @@ function removeLeftLock(lock, sig) {
     if (now && now.sig === sig) rmSync(lock, { force: true });
     return true;
   } finally {
-    rmSync(guard, { recursive: true, force: true });
+    try { rmdirSync(guard); } catch { /* gone */ }
   }
 }
 
@@ -1023,7 +1078,8 @@ function holdLock(lock, leftMs) {
         const holder = JSON.parse(readFileSync(lock, 'utf8'));
         if (holder.pid !== process.pid) return;
         const next = `${lock}.${process.pid}`;
-        writeFileSync(next, JSON.stringify({ ...holder, agy: pid }));
+        rmSync(next, { force: true });
+        writeFileSync(next, JSON.stringify({ ...holder, agy: pid }), { flag: 'wx' }); // made new, never through a link
         renameSync(next, lock); // replaces the file in one step: a waiter never reads half of it
       } catch { /* keep the lock as it is */ }
     },
@@ -1058,7 +1114,13 @@ async function takeTurn(minutes) {
     if (!seen || seen.sig !== current.sig || now - last > 5000) seen = { sig: current.sig, at: now };
     last = now;
     if (leftBehind(current, now - seen.at)) {
-      if (!removeLeftLock(lock, current.sig)) await sleep(100);
+      if (removeLeftLock(lock, current.sig)) continue;
+      // Another waiter is taking it over, or the guard of one that was killed is in the way.
+      if (now >= giveUp) {
+        stop(EXIT.timeout, `the lock file ${lock} was left behind by a run that has ended, but in ${inMinutes(ms / 2)}, half of this `
+          + `run's time limit, no run could take it over: the folder ${lock}.takeover is in the way. If no other run is waiting, delete it.`);
+      }
+      await sleep(100);
       continue;
     }
     const who = current.holder ? `process ${current.holder.pid}` : 'another process';
@@ -1103,16 +1165,25 @@ function stillThere(fd, file) {
 }
 function openNoLinks(given) {
   const file = path.resolve(given);
-  let back = null;
-  try { back = process.cwd(); } catch { /* the folder this ran in is gone; the paths here are all whole */ }
   let fd = null;
+  if (process.platform === 'win32') {
+    // Windows looks a path up by its name again even when it is relative to the folder this script is in, so changing
+    // into the folder would pin nothing (and fails for a folder whose path is over 260 characters): the folder is
+    // checked by name, and the file opened by its whole path.
+    if (!linkFree(path.dirname(file))) linked(file);
+    try { fd = openSync(file, READ_ONLY); } catch (e) { stop(EXIT.usage, `${file} cannot be read (${e.code})`); }
+    if (!stillThere(fd, file)) { closeSync(fd); linked(file); }
+    return fd;
+  }
+  // The folder to come back to, as the one this script holds (Node remembers the name it had at the start).
+  const back = here();
   try {
     try { process.chdir(path.dirname(file)); } catch (e) {
       if (e.code === 'ELOOP') linked(file);
       stop(EXIT.usage, `${file} cannot be read (${e.code})`);
     }
     if (here() !== path.dirname(file)) linked(file);
-    try { fd = openSync(path.basename(file), constants.O_RDONLY | (constants.O_NOFOLLOW || 0)); } catch (e) {
+    try { fd = openSync(path.basename(file), READ_ONLY); } catch (e) {
       if (e.code === 'ELOOP' || e.code === 'EMLINK') linked(file);
       stop(EXIT.usage, `${file} cannot be read (${e.code})`);
     }
@@ -1187,6 +1258,7 @@ function checkFiles(files) {
 // script. So `--schema narration-check` and the skill's own `schemas/...` paths work from the user's project folder.
 const isFile = (p) => { try { return statSync(p).isFile(); } catch { return false; } };
 const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+const isDirItself = (p) => { try { return lstatSync(p).isDirectory(); } catch { return false; } };
 function findSchema(value) {
   if (isFile(value)) return path.resolve(value);
   const bundled = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'schemas');
@@ -1226,12 +1298,16 @@ function checkSchema(file) {
 }
 
 // --- Images -----------------------------------------------------------------------------------------------------------
-// The format a file really has, from its first bytes (an image saved under the wrong extension has been seen).
+// The format a file really has, from its first bytes (an image saved under the wrong extension has been seen): of an
+// open file, or of the file at a path.
 function imageType(file) {
   const head = Buffer.alloc(12);
   try {
-    const fd = openSync(file, 'r');
-    try { readSync(fd, head, 0, 12, 0); } finally { closeSync(fd); }
+    if (typeof file === 'number') readSync(file, head, 0, 12, 0);
+    else {
+      const fd = openSync(file, READ_ONLY);
+      try { readSync(fd, head, 0, 12, 0); } finally { closeSync(fd); }
+    }
   } catch { return null; }
   if (head[0] === 0x89 && head.toString('latin1', 1, 4) === 'PNG') return '.png';
   if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return '.jpg';
@@ -1249,11 +1325,23 @@ function freshImage(file, since) {
   return { file, time: st.mtimeMs };
 }
 const newer = (a, b) => (b && (!a || b.time > a.time) ? b : a);
+// agy's folder of conversations, and the conversations of this run: its own and those of the sub-agents agy named.
+const brainFolder = () => path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+const conversations = (conversationId, subagents) => [conversationId, ...subagents].map(String)
+  .filter((id) => /^[\w.-]+$/.test(id) && !/^\.+$/.test(id));
+const within = (dir, p) => {
+  const rel = path.relative(dir, p);
+  return !(rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel));
+};
 
 // Find the image the agent made: its reply should be the path, but it may be quoted, wrapped in a sentence, a file://
 // URL, or start with ~. Only a file made during this run counts: the reply may also name an older picture (the one a
-// variant was based on, say). Then look in the run folder.
-function findImage(reply, dir, since) {
+// variant was based on, say). Then look in the run folder. A path to another computer is never looked up (on Windows
+// that would sign in to it). With --no-links a path the reply names counts only in agy's own folders for this run, the
+// run folder and this run's conversations, first by its name (so nothing elsewhere is looked up), then by its folder's
+// real path, by which it is then taken: anywhere else (in the project, say) it may be a file someone else put there
+// for the reply to name.
+function findImage(reply, dir, since, ids) {
   const clean = (s) => {
     let p = s.trim().replace(/^[`'"<([]+/, '').replace(/[`'">)\].,;:]+$/, '').trim();
     if (/^file:\/\//i.test(p)) { p = decodeURIComponent(p.slice(7)); if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1); }
@@ -1263,8 +1351,21 @@ function findImage(reply, dir, since) {
   const candidates = [reply, ...reply.split(/\r?\n/)].map(clean).filter((p) => IMAGE.test(p));
   const inText = /(?:^|[\s(`'"])((?:[A-Za-z]:[\\/]|\/|~[\\/]|file:\/\/)[^\n`'"<>|*?]+?\.(?:png|jpe?g|webp|gif))(?=$|[\s)`'".,;:])/gim;
   for (const m of reply.matchAll(inText)) candidates.push(clean(m[1]));
+  const ours = noLinks ? [dir, ...ids.map((id) => path.join(brainFolder(), id))] : [];
+  const places = [...ours, ...ours.map(real)];
+  const where = (c) => {
+    const p = path.resolve(dir, c);
+    if (process.platform === 'win32' && /^[\\/]{2}/.test(p)) return null;
+    if (!noLinks) return p;
+    if (!places.some((place) => within(place, p))) return null;
+    const folder = real(path.dirname(p));
+    return places.some((place) => within(place, folder)) ? path.join(folder, path.basename(p)) : null;
+  };
   let best = null;
-  for (const c of candidates) best = newer(best, freshImage(path.resolve(dir, c), since));
+  for (const c of candidates) {
+    const p = where(c);
+    if (p) best = newer(best, freshImage(p, since));
+  }
   if (best) return best.file;
   for (const f of readdirSync(dir)) best = newer(best, freshImage(path.join(dir, f), since));
   return best && best.file;
@@ -1275,8 +1376,8 @@ function findImage(reply, dir, since) {
 // sub-agent may have used another conversation, or agy's scratch folder: take an image from there only when exactly one
 // place got images during this run. With more (the user may be using agy at the same time), there is no telling which
 // one is ours, and a wrong picture is worse than none.
-function recentImage(conversationId, since, subagents = []) {
-  const brain = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+function recentImage(ours, since) {
+  const brain = brainFolder();
   const newest = (dir, depth) => {
     let best = null, entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return null; }
@@ -1287,7 +1388,6 @@ function recentImage(conversationId, since, subagents = []) {
     }
     return best;
   };
-  const ours = [conversationId, ...subagents].map(String).filter((id) => /^[\w.-]+$/.test(id) && !/^\.+$/.test(id));
   for (const id of ours) {
     const found = newest(path.join(brain, id), 4);
     if (found) return { file: found.file };
@@ -1366,17 +1466,54 @@ function freeName(stem, ext) {
   while (lexists(`${stem}-${n}${ext}`)) n++;
   return `${stem}-${n}${ext}`;
 }
-// Save the new image under the first free name, making the folders it needs. Returns the path written. When it cannot
-// be saved, the folders it made are taken away again.
-function saveImage(found, stem, ext) {
-  const target = freeName(stem, ext);
-  const made = mkdirSync(path.dirname(target), { recursive: true });
+// The image found, opened once to be copied: following no link, and only while it is still the regular file found, made
+// during this run. Its type is read and its copy made from that open file, so a link or another file put at its path
+// after it was found is never used.
+function openImage(file, since) {
+  let fd;
+  try { fd = openSync(file, READ_ONLY); } catch (e) { throw new Error(`agy's image ${file} cannot be opened (${e.code})`); }
+  const opened = fstatSync(fd, { bigint: true });
+  let named = null;
+  try { named = lstatSync(file, { bigint: true }); } catch { /* gone */ }
+  if (opened.isFile() && named && named.dev === opened.dev && named.ino === opened.ino && Number(opened.mtimeMs) >= since) return fd;
+  closeSync(fd);
+  throw new Error(`agy's image ${file} changed after it was found`);
+}
+// Copy an open file into a new file, never over anything (a name taken, by a link too, fails). A part copied before a
+// failure is taken away.
+function copyOpen(fd, name) {
+  const out = openSync(name, 'wx');
+  let open = true;
   try {
-    copyFileSync(found, target, constants.COPYFILE_EXCL);
+    const chunk = Buffer.alloc(1024 * 1024);
+    for (let at = 0, n; (n = readSync(fd, chunk, 0, chunk.length, at)) > 0; at += n) {
+      for (let put = 0; put < n;) put += writeSync(out, chunk, put, n - put);
+    }
+    open = false;
+    closeSync(out);
   } catch (e) {
-    for (let d = path.dirname(target); made; d = path.dirname(d)) {
+    if (open) try { closeSync(out); } catch { /* closed */ }
+    try { unlinkSync(name); } catch { /* gone */ }
+    throw e;
+  }
+}
+// Save the new image (an open file) under the first free name, making the folders it needs one at a time. Returns the
+// path written. When it cannot be saved, the folders it made are taken away again.
+function saveImage(fd, stem, ext) {
+  const target = freeName(stem, ext);
+  let at = path.dirname(target);
+  const rest = [];
+  while (!lexists(at) && path.dirname(at) !== at) { rest.unshift(path.basename(at)); at = path.dirname(at); }
+  const made = [];
+  try {
+    for (const name of rest) {
+      at = path.join(at, name);
+      try { mkdirSync(at); made.push(at); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    }
+    copyOpen(fd, target);
+  } catch (e) {
+    for (const d of made.reverse()) {
       try { rmdirSync(d); } catch { break; }
-      if (d === made) break;
     }
     throw e;
   }
@@ -1384,19 +1521,41 @@ function saveImage(found, stem, ext) {
 }
 // The same with --no-links. The script changes into the folder (making the missing ones on the way one at a time, each
 // in the one before) and checks where it is at every step, then writes the file there by its name alone: a folder
-// swapped for a link meanwhile is refused, and the file lands in the very folder that was checked.
-function saveImageNoLinks(found, stem, ext) {
+// swapped for a link meanwhile is refused, and the file lands in the very folder that was checked. On Windows, where
+// that pins nothing (see openNoLinks), each folder is made and checked by its whole path, and the file is made by its
+// whole path and checked again.
+function saveImageNoLinks(fd, stem, ext) {
   let at = path.dirname(stem);
   const rest = [];
   while (!lexists(at) && path.dirname(at) !== at) { rest.unshift(path.basename(at)); at = path.dirname(at); }
+  const moved = (p) => new Error(`${p} has a symbolic link on its way now, or changed after it was checked`);
+  if (process.platform === 'win32') {
+    const made = [];
+    try {
+      if (!linkFree(at)) throw moved(at);
+      for (const name of rest) {
+        at = path.join(at, name);
+        try { mkdirSync(at); made.push(at); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+        if (!linkFree(at)) throw moved(at);
+      }
+      const target = freeName(path.join(at, path.basename(stem)), ext);
+      copyOpen(fd, target);
+      if (!linkFree(target)) throw moved(target);
+      return target;
+    } catch (e) {
+      for (const d of made.reverse()) {
+        try { rmdirSync(d); } catch { break; }
+      }
+      throw e;
+    }
+  }
   let sure = false;
   const check = () => {
-    if (here() !== at) throw new Error(`${at} has a symbolic link on its way now, or changed after it was checked`);
+    if (here() !== at) throw moved(at);
     sure = true;
   };
   const made = []; // the folders made on the way, and whether this script went into each
-  let back = null;
-  try { back = process.cwd(); } catch { /* the folder this ran in is gone; the paths here are all whole */ }
+  const back = here(); // the folder to come back to, as the one this script holds
   try {
     process.chdir(at);
     check();
@@ -1411,7 +1570,7 @@ function saveImageNoLinks(found, stem, ext) {
       check();
     }
     const name = freeName(path.basename(stem), ext);
-    copyFileSync(found, name, constants.COPYFILE_EXCL);
+    copyOpen(fd, name);
     return path.join(at, name);
   } catch (e) {
     // The image could not be saved: take away the folders made for it, each by its name from the folder above it,
@@ -1433,21 +1592,37 @@ function saveImageNoLinks(found, stem, ext) {
 async function generateImage(values, prompt, model, minutes) {
   const request = `Generate one image: ${prompt}\nDo not run shell commands. When done, reply with the full path of the image file only.`;
   checkLength(request);
-  // The image's name is made from the path given: a folder there would put it beside that folder, as <folder>.jpg.
+  // The image's name is made from the path given: a folder there would put it beside that folder, as <folder>.jpg. So
+  // would a path that ends with a separator, . or .. (a folder, made yet or not). With --no-links a link at the name is
+  // not looked up: it is a name taken, and the image goes beside it.
   const asked = path.resolve(values.image);
-  if (isDir(asked)) stop(EXIT.usage, `--image names a folder (${asked}): give the path of the image file to make, such as ${path.join(asked, 'cover.jpg')}`);
+  const lastName = values.image.split(process.platform === 'win32' ? /[\\/]/ : '/').pop();
+  if (['', '.', '..'].includes(lastName) || (noLinks ? isDirItself(asked) : isDir(asked))) {
+    stop(EXIT.usage, `--image names a folder (${asked}): give the path of the image file to make, such as ${path.join(asked, 'cover.jpg')}`);
+  }
   // The folder it goes in, or the nearest one of its folders that exists, must be a folder: checked before agy spends
   // anything.
   let near = path.dirname(asked);
   while (!lexists(near) && path.dirname(near) !== near) near = path.dirname(near);
   if (noLinks && !linkFree(near)) linked(near);
   if (!isDir(near)) stop(EXIT.usage, `--image: ${near} is not a folder, so the image cannot be saved at ${asked}`);
+  // One this user can write in, on macOS and Linux (on Windows, access rules are more than this check sees).
+  if (process.platform !== 'win32') {
+    try { accessSync(near, constants.W_OK | constants.X_OK); } catch (e) {
+      stop(EXIT.usage, `--image: you cannot write in ${near} (${e.code}), so the image cannot be saved at ${asked}`);
+    }
+  }
   // So must the names of the folders still to make and of the image itself.
   const toMake = path.relative(near, asked).split(path.sep);
   for (const [i, name] of toMake.entries()) {
     const image = i === toMake.length - 1;
     const problem = nameProblem(image ? path.basename(name, path.extname(name)) : name, { image });
     if (problem) stop(EXIT.usage, `--image: the ${image ? 'image\'s name' : 'folder name'} ${first(name, 60)} ${problem}, so the image cannot be saved at ${first(asked, 300)}`);
+  }
+  // And the whole path, with the same room (Windows takes paths longer than its command line can pass).
+  const most = process.platform === 'darwin' ? 1024 : 4096;
+  if (process.platform !== 'win32' && Buffer.byteLength(asked, 'utf8') + 10 >= most) {
+    stop(EXIT.usage, `--image: the path is too long (${Buffer.byteLength(asked, 'utf8')} bytes; the most is ${most - 11}), so the image cannot be saved at ${clip(asked, 300)}`);
   }
   checkSetup(model);
   const turn = await takeTurn(minutes);
@@ -1461,34 +1636,40 @@ async function generateImage(values, prompt, model, minutes) {
   const problem = diagnose(r, env, turn.minutes);
   if (problem) stop(...problem);
   const reply = String(env.response ?? '');
-  let found = findImage(reply, dir, started);
+  const ids = conversations(env.conversation_id, r.watch.subagents());
+  let found = findImage(reply, dir, started, ids);
   let ambiguous = 0;
-  if (!found) ({ file: found, ambiguous = 0 } = recentImage(env.conversation_id, started, r.watch.subagents()));
+  if (!found) ({ file: found, ambiguous = 0 } = recentImage(ids, started));
   if (!found) {
     const denied = Array.isArray(env.denied_actions) && env.denied_actions.length
       ? `\nagy refused some of Gemini's actions: ${first(JSON.stringify(env.denied_actions), 400)}` : '';
     const why = ambiguous ? ` Images turned up in ${ambiguous} agy folders during this run, so none was taken; try again when agy is not busy elsewhere.` : '';
     stop(EXIT.failed, `no new image came back.${why} Gemini replied: ${last(reply, 500).replace(/\s+/g, ' ').trim() || '(nothing)'}${denied}`);
   }
-  const notes = [];
-  const kind = imageType(found) || path.extname(found).toLowerCase().replace('.jpeg', '.jpg');
-  let ext = path.extname(asked);
-  const stem = asked.slice(0, asked.length - ext.length);
-  if (ext.toLowerCase().replace('.jpeg', '.jpg') !== kind) {
-    notes.push(`Gemini made a ${kind.slice(1)} image, so it was saved with that extension.`);
-    ext = kind;
-  }
   // A picture agy saved in the run folder goes away with that folder, so only a copy kept elsewhere is named. Compare
   // real paths: agy may name the folder without the symbolic links on the way to it (macOS's /tmp is one).
   const from = path.resolve(found);
   const rel = path.relative(real(dir), real(from));
   const kept = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  const keptNote = kept ? ` agy kept a copy at ${from}.` : '';
+  let ext = path.extname(asked);
+  const stem = asked.slice(0, asked.length - ext.length);
+  let fd;
+  try { fd = openImage(from, started); } catch (e) { stop(EXIT.failed, `the image could not be saved at ${stem}${ext}: ${e.message}${keptNote}`); }
+  const notes = [];
   let target;
   try {
-    target = noLinks ? saveImageNoLinks(from, stem, ext) : saveImage(from, stem, ext);
+    const kind = imageType(fd) || path.extname(from).toLowerCase().replace('.jpeg', '.jpg');
+    if (ext.toLowerCase().replace('.jpeg', '.jpg') !== kind) {
+      notes.push(`Gemini made a ${kind.slice(1)} image, so it was saved with that extension.`);
+      ext = kind;
+    }
+    target = noLinks ? saveImageNoLinks(fd, stem, ext) : saveImage(fd, stem, ext);
   } catch (e) {
     if (e instanceof Stop) throw e;
-    stop(EXIT.failed, `the image could not be saved at ${stem}${ext}: ${e.message}${kept ? ` agy kept a copy at ${from}.` : ''}`);
+    stop(EXIT.failed, `the image could not be saved at ${stem}${ext}: ${e.message}${keptNote}`);
+  } finally {
+    closeSync(fd);
   }
   if (path.basename(target) !== `${path.basename(stem)}${ext}`) {
     notes.push(`${path.basename(stem)}${ext} already exists, so the new image was saved as ${path.basename(target)}.`);
@@ -1511,7 +1692,7 @@ async function askAboutFiles(values, prompt, model, files, minutes) {
   // which goes with that folder.
   const schemaCopy = schema ? `${dir}.schema.json` : null;
   if (schemaCopy) {
-    writeFileSync(schemaCopy, schemaText, { mode: 0o600 });
+    writeFileSync(schemaCopy, schemaText, { mode: 0o600, flag: 'wx' }); // made new, never through a link
     active.cleanups.push(() => removeFolder(schemaCopy));
   }
   const staged = await stage(files, dir, values['keep-names']);
@@ -1597,8 +1778,8 @@ main().then((code) => {
 }, (e) => {
   active.over = true;
   if (stopped) return; // the stop ends the run (see endWith)
-  // A message may quote agy or Gemini: nothing in it may act on the terminal.
-  toStderr(printableLines(e instanceof Stop ? e.message : (e && e.stack) || e));
+  // A message may quote agy or Gemini: toStderr makes sure nothing in it acts on the terminal.
+  toStderr(e instanceof Stop ? e.message : (e && e.stack) || e);
   process.exitCode = e instanceof Stop ? e.code : EXIT.failed;
   if (stoppedAfterAnswer) exitWhenOut(process.exitCode);
 });
