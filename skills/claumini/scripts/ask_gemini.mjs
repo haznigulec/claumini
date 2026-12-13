@@ -67,7 +67,8 @@
 // before Gemini began (agy itself waits up to 5 minutes for each MCP server to connect; a longer timeoutSeconds in its
 // MCP settings makes this longer, and -1, or settings that cannot be read, turn the check off): it is stopped, with
 // exit code 3. CLAUMINI_START_LIMIT_MINUTES sets that limit (0 turns it off). CLAUMINI_AGY_OUTPUT=json asks agy for its
-// one JSON answer at the end instead: no progress, no tools, no partial text from pieces, no such check. Needs Node
+// one JSON answer at the end instead: the progress then only says that the run waits, starts, is still working and has
+// answered, and there are no tools, no partial text from pieces and no such check. Needs Node
 // 18.3+ and `agy` signed in (`agy login`). Set AGY to its path if it is not on PATH. An AGY path ending in .js, .mjs or
 // .cjs is run with Node (the tests use this to stand in a fake agy). CLAUMINI_TMP moves the temp folders (default: a
 // private folder of your own under the system's temporary folder).
@@ -384,7 +385,8 @@ function say(kind, f) {
     case 'started': return `Gemini started${f.model ? ` (${f.model})` : ''}`;
     case 'tool': return `Gemini ${f.state === 'started' ? 'is using' : 'used'} ${f.tool}${f.input ? `: ${f.input}` : ''}${f.error ? ` (failed: ${f.error})` : ''}`;
     case 'writing': return `Gemini is writing its answer (${f.chars.toLocaleString('en-US')} characters so far)`;
-    case 'working': return `Gemini is still working (${plural(Math.max(1, Math.round(f.seconds / 60)), 'minute')} so far)`;
+    // Before agy has said anything (in json mode, until the end) nothing is known of Gemini: only that agy runs.
+    case 'working': return `${active.watch && active.watch.started ? 'Gemini' : 'agy'} is still working (${plural(Math.max(1, Math.round(f.seconds / 60)), 'minute')} so far)`;
     case 'answered': return 'Gemini answered';
     default: return kind;
   }

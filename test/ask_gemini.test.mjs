@@ -912,6 +912,12 @@ test('says at least once a minute that the run goes on, and how long agy may sta
   const events = progressEvents(r.err);
   assert.ok(events.some((e) => e.progress === 'working' && /^Gemini is still working/.test(e.message)), r.err);
   assert.equal(events.find((e) => e.progress === 'starting').stuck_after, 30);
+  // In json mode nothing is known of Gemini until the end: only that agy is still at work.
+  const json = ask(['--progress-json', '--timeout', '1', '--prompt', 'x', file('a.wav')],
+    { FAKE_AGY_MODE: 'slow', FAKE_AGY_DELAY_MS: '1500', FAKE_AGY_TIMES: path.join(work, 'beat.jsonl'), CLAUMINI_TEST_HEARTBEAT_MS: '400', CLAUMINI_AGY_OUTPUT: 'json' });
+  assert.equal(json.code, 0, json.err);
+  const working = progressEvents(json.err).filter((e) => e.progress === 'working');
+  assert.ok(working.length && working.every((e) => /^agy is still working/.test(e.message)), json.err);
 });
 
 test('prints no characters a terminal would act on', () => {
