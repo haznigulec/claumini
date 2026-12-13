@@ -11,7 +11,7 @@
 // result event that carries the envelope. With --output-format json it prints the envelope alone. FAKE_AGY_CWD is the
 // folder it says it runs in (agy may name it its own way), FAKE_AGY_PERMISSION_MODE its permission mode.
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -320,9 +320,11 @@ switch (mode) {
     // Exits cleanly without printing anything (agy has been seen to drop its output now and then).
     break;
   case 'image': {
-    // The real CLI saves the picture in its own folder (FAKE_IMAGE_DIR here) and replies with the path.
+    // The real CLI saves the picture in its own folder (FAKE_IMAGE_DIR here) and replies with the path. FAKE_IMAGE_MODE
+    // (octal, such as 000) gives the picture those permissions, so that it cannot be copied.
     const file = path.join(process.env.FAKE_IMAGE_DIR, `generated image${process.env.FAKE_IMAGE_EXT || '.png'}`);
     writeFileSync(file, imageBytes());
+    if (process.env.FAKE_IMAGE_MODE) chmodSync(file, parseInt(process.env.FAKE_IMAGE_MODE, 8));
     const reply = process.env.FAKE_IMAGE_REPLY === 'sentence' ? `I saved the image to ${file}. Enjoy!`
       : process.env.FAKE_IMAGE_REPLY === 'backticks' ? `\`${file}\``
         : process.env.FAKE_IMAGE_REPLY === 'variant' ? `Based on ${process.env.FAKE_IMAGE_OLD}, I made ${file}.`

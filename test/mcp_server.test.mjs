@@ -218,6 +218,19 @@ test('passes a bundled schema by name, a schema file in the project, or one give
   }
   assert.ok(!existsSync(log), 'agy was not called');
 
+  // A path outside the folders is not swapped for the bundled schema of the same name (it may be a changed copy of
+  // it), but a bundled schema may be named by its own whole path.
+  rmSync(log, { force: true });
+  const elsewhere = await s.call('ask_gemini', { prompt: 'x', files: ['a.wav'], schema: path.join(work, 'elsewhere', 'media-review.schema.json') });
+  assert.equal(elsewhere.result.isError, true);
+  assert.match(texts(elsewhere)[0], /^the schema .*elsewhere.media-review\.schema\.json is outside the folders this server may use [\s\S]* A bundled schema is given by its name alone: media-review\.$/);
+  assert.ok(!existsSync(log), 'agy was not called');
+  for (const schema of [path.join(ROOT, 'skills', 'claumini', 'schemas', 'media-review.schema.json'), path.join(ROOT, 'skills', 'claumini', 'schemas', 'media-review')]) {
+    const byItsPath = await s.call('ask_gemini', { prompt: 'x', files: ['a.wav'], schema });
+    assert.equal(byItsPath.result.isError, undefined, JSON.stringify(byItsPath.result));
+    assert.equal(lastCall().schema, bundledText);
+  }
+
   // A folder in the project with a bundled schema's name does not hide that schema.
   mkdirSync(path.join(project, 'media-review'), { recursive: true });
   assert.equal(texts(await s.call('ask_gemini', { prompt: 'x', files: ['a.wav'], schema: 'media-review' }))[0], '{\n  "ok": true\n}');
@@ -405,6 +418,24 @@ test('the folders given may themselves be hidden: the rule is about the names in
   assert.equal(texts(await s.call('ask_gemini', { prompt: 'x', files: ['take.wav'] }))[0], 'fine');
   assert.match(texts(await s.call('ask_gemini', { prompt: 'x', files: ['.git/x.wav'] }))[0], /hidden/);
   await s.close();
+
+  // A hidden folder given inside another folder given counts as given, in either order: the nearest folder decides.
+  const media = path.join(hiddenProject, '.media');
+  mkdirSync(path.join(media, '.cache'), { recursive: true });
+  writeFileSync(path.join(media, 'clip.wav'), 'RIFF');
+  writeFileSync(path.join(media, '.cache', 'old.wav'), 'RIFF');
+  for (const args of [['--folder', hiddenProject, '--folder', media], ['--folder', media, '--folder', hiddenProject]]) {
+    const both = serve({ args });
+    await both.start();
+    // By its whole path, and by a path from the first folder (relative paths start there).
+    for (const f of [path.join(media, 'clip.wav'), path.relative(args[1], path.join(media, 'clip.wav'))]) {
+      const reply = await both.call('ask_gemini', { prompt: 'x', files: [f] });
+      assert.equal(texts(reply)[0], 'fine', `${args.join(' ')}: ${f}: ${JSON.stringify(reply.result)}`);
+    }
+    assert.match(texts(await both.call('ask_gemini', { prompt: 'x', files: [path.join(media, '.cache', 'old.wav')] }))[0], /hidden/);
+    assert.match(texts(await both.call('ask_gemini', { prompt: 'x', files: [path.join(hiddenProject, '.git', 'x.wav')] }))[0], /hidden/);
+    await both.close();
+  }
 });
 
 test('a --folder that cannot be used is said, and the folder the server started in is not used instead', async () => {

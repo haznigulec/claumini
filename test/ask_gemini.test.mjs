@@ -362,6 +362,45 @@ test('--image names the file to make: a folder there is refused before agy is as
     assert.match(r.err, /--image: .*not-a-folder\.wav is not a folder, so the image cannot be saved at/);
     assert.ok(!existsSync(log), 'agy was not called');
   }
+  // A name the system cannot make, the image's own or a folder's on the way to it.
+  const names = [
+    [path.join(work, 'long', `${'x'.repeat(250)}.png`), /--image: the image's name x+ is too long \(250 bytes before the extension; the most is 245\), so the image cannot be saved at /],
+    [path.join(work, 'long', 'y'.repeat(256), 'cover.png'), /--image: the folder name y+ is too long \(256 bytes; the most is 255\), so the image cannot be saved at /],
+  ];
+  if (process.platform === 'win32') {
+    names.push(
+      [path.join(work, 'long', 'con.png'), /--image: the image's name con\.png is a name that Windows keeps for a device/],
+      [path.join(work, 'long', 'aux', 'cover.png'), /--image: the folder name aux is a name that Windows keeps for a device/],
+      [path.join(work, 'long', 'a|b.png'), /--image: the image's name a\|b\.png holds a character that Windows does not allow/],
+      [path.join(work, 'long', 'dots.', 'cover.png'), /--image: the folder name dots\. ends with a dot or a space/],
+    );
+  }
+  for (const [value, pattern] of names) {
+    for (const flags of [[], ['--no-links']]) {
+      const r = ask([...flags, '--image', value, '--prompt', 'x'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: work });
+      assert.equal(r.code, 2, r.err);
+      assert.match(r.err, pattern);
+      assert.ok(!existsSync(log), 'agy was not called');
+      assert.ok(!existsSync(path.join(work, 'long')), 'no folder was made');
+    }
+  }
+});
+
+test('an image that cannot be saved leaves no folder made for it', {
+  skip: (process.platform === 'win32' && 'file permissions work otherwise on Windows')
+    || (process.getuid && process.getuid() === 0 && 'root can read any file'),
+}, () => {
+  for (const flags of [[], ['--no-links']]) {
+    const cliFolder = path.join(work, `cli-images-unreadable${flags.length}`);
+    mkdirSync(cliFolder, { recursive: true });
+    // By its real path: --no-links refuses a path with a link on its way, as macOS's temporary folder has.
+    const top = path.join(realpathSync.native(work), `unsaved${flags.length}`);
+    const r = ask([...flags, '--image', path.join(top, 'a', 'b', 'cover.png'), '--prompt', 'x'],
+      { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: cliFolder, FAKE_IMAGE_MODE: '000' });
+    assert.equal(r.code, 1, r.err);
+    assert.match(r.err, /the image could not be saved at .*cover\.png: .*EACCES/);
+    assert.ok(!existsSync(top), 'the folders made for it were taken away');
+  }
 });
 
 test('a link already at the image\'s name counts as a file there: the image goes beside it', { skip: process.platform === 'win32' && 'symbolic links need extra rights on Windows' }, () => {

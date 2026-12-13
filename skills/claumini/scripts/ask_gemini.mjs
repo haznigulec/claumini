@@ -13,7 +13,8 @@
 //   --timeout <minutes>    the most the whole call may take, waiting for another run included (default 20, or 10 with
 //                          --image; at most 1440, a day); agy itself gets what is left, at least half of it
 //   --keep-names           show Gemini the original file names (made safe) instead of file1, file2, ...
-//   --image <path>         generate one image and save it here (the path of a file, not of a folder)
+//   --image <path>         generate one image and save it here (the path of a file, not of a folder, whose name and
+//                          missing folders the system can make: that is checked before agy starts)
 //   --progress             say on stderr what Gemini is doing, in short lines for a person (the default when stderr is a
 //                          terminal)
 //   --progress-json        the same for programs: one JSON object per line on stderr, {"progress": <kind>, "message":
@@ -85,7 +86,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import {
   closeSync, constants, copyFileSync, createReadStream, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync,
-  mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, utimesSync,
+  mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
@@ -1342,6 +1343,21 @@ function checkSetup(model) {
 
 const timeLimit = (minutes) => `${Math.max(1, Math.ceil(minutes * 60))}s`;
 
+// Why a folder or an image could not be made under this name (null when it can), known before agy spends anything.
+// An image's name keeps room for what saving it may add: -2, -3, ... and another extension.
+function nameProblem(name, { image = false } = {}) {
+  const room = image ? 10 : 0;
+  if (Math.max(Buffer.byteLength(name, 'utf8'), name.length) + room > 255) {
+    return `is too long (${Buffer.byteLength(name, 'utf8')} bytes${image ? ' before the extension' : ''}; the most is ${255 - room})`;
+  }
+  if (process.platform === 'win32') {
+    if (/[<>:"|?*\u0000-\u001f]/.test(name)) return 'holds a character that Windows does not allow in a name (<>:"|?* or a control character)';
+    if (!image && /[. ]$/.test(name)) return 'ends with a dot or a space, which Windows drops';
+    if (/^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\..*)?$/i.test(name.trim())) return 'is a name that Windows keeps for a device';
+  }
+  return null;
+}
+
 // The first free name among stem.ext, stem-2.ext, stem-3.ext, ... A name that is taken by anything, a link that leads
 // nowhere included, is passed over.
 function freeName(stem, ext) {
@@ -1350,11 +1366,20 @@ function freeName(stem, ext) {
   while (lexists(`${stem}-${n}${ext}`)) n++;
   return `${stem}-${n}${ext}`;
 }
-// Save the new image under the first free name, making the folders it needs. Returns the path written.
+// Save the new image under the first free name, making the folders it needs. Returns the path written. When it cannot
+// be saved, the folders it made are taken away again.
 function saveImage(found, stem, ext) {
   const target = freeName(stem, ext);
-  mkdirSync(path.dirname(target), { recursive: true });
-  copyFileSync(found, target, constants.COPYFILE_EXCL);
+  const made = mkdirSync(path.dirname(target), { recursive: true });
+  try {
+    copyFileSync(found, target, constants.COPYFILE_EXCL);
+  } catch (e) {
+    for (let d = path.dirname(target); made; d = path.dirname(d)) {
+      try { rmdirSync(d); } catch { break; }
+      if (d === made) break;
+    }
+    throw e;
+  }
   return target;
 }
 // The same with --no-links. The script changes into the folder (making the missing ones on the way one at a time, each
@@ -1364,21 +1389,42 @@ function saveImageNoLinks(found, stem, ext) {
   let at = path.dirname(stem);
   const rest = [];
   while (!lexists(at) && path.dirname(at) !== at) { rest.unshift(path.basename(at)); at = path.dirname(at); }
-  const check = () => { if (here() !== at) throw new Error(`${at} has a symbolic link on its way now, or changed after it was checked`); };
+  let sure = false;
+  const check = () => {
+    if (here() !== at) throw new Error(`${at} has a symbolic link on its way now, or changed after it was checked`);
+    sure = true;
+  };
+  const made = []; // the folders made on the way, and whether this script went into each
   let back = null;
   try { back = process.cwd(); } catch { /* the folder this ran in is gone; the paths here are all whole */ }
   try {
     process.chdir(at);
     check();
     for (const name of rest) {
-      try { mkdirSync(name); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+      const step = { name, mine: false, entered: false };
+      try { mkdirSync(name); step.mine = true; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+      made.push(step);
+      sure = false;
       process.chdir(name);
+      step.entered = true;
       at = path.join(at, name);
       check();
     }
     const name = freeName(path.basename(stem), ext);
     copyFileSync(found, name, constants.COPYFILE_EXCL);
     return path.join(at, name);
+  } catch (e) {
+    // The image could not be saved: take away the folders made for it, each by its name from the folder above it,
+    // and only while this script is where it checked it is (an empty folder of the same name elsewhere stays).
+    if (sure) {
+      for (const step of made.reverse()) {
+        try {
+          if (step.entered) process.chdir('..');
+          if (step.mine) rmdirSync(step.name);
+        } catch { break; }
+      }
+    }
+    throw e;
   } finally {
     if (back) try { process.chdir(back); } catch { /* gone meanwhile */ }
   }
@@ -1396,6 +1442,13 @@ async function generateImage(values, prompt, model, minutes) {
   while (!lexists(near) && path.dirname(near) !== near) near = path.dirname(near);
   if (noLinks && !linkFree(near)) linked(near);
   if (!isDir(near)) stop(EXIT.usage, `--image: ${near} is not a folder, so the image cannot be saved at ${asked}`);
+  // So must the names of the folders still to make and of the image itself.
+  const toMake = path.relative(near, asked).split(path.sep);
+  for (const [i, name] of toMake.entries()) {
+    const image = i === toMake.length - 1;
+    const problem = nameProblem(image ? path.basename(name, path.extname(name)) : name, { image });
+    if (problem) stop(EXIT.usage, `--image: the ${image ? 'image\'s name' : 'folder name'} ${first(name, 60)} ${problem}, so the image cannot be saved at ${first(asked, 300)}`);
+  }
   checkSetup(model);
   const turn = await takeTurn(minutes);
   const dir = newRunFolder();

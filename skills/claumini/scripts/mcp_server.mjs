@@ -16,7 +16,8 @@
 // neither is named does the folder the server was started in count, unless it is the home folder or the top of a
 // drive. A folder or root that was named but cannot be used (it does not exist, or the client has not said its roots)
 // is never replaced by another: calls say what is wrong. Inside those folders no hidden file or folder (a name that
-// starts with a dot, such as .git or .env) is sent, read as a schema or written. A path is judged by its name first, so
+// starts with a dot, such as .git or .env) is sent, read as a schema or written; of two folders one inside the other,
+// the nearer one counts. A path is judged by its name first, so
 // nothing outside the folders is touched, then by where it leads: a link counts by where it points, and one that points
 // outside is not followed. A relative path is taken from the first of those folders. ask_gemini.mjs gets real paths and
 // --no-links, so a file or folder that has become a link since it was checked is refused, not followed (on Windows, see
@@ -44,6 +45,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ASK = path.join(HERE, 'ask_gemini.mjs');
 const DOCTOR = path.join(HERE, 'doctor.mjs');
 const SCHEMAS = path.join(HERE, '..', 'schemas');
+// The bundled schemas' folder by both of its names, to know a call that names a schema in it by its whole path.
+const SCHEMA_FOLDERS = [SCHEMAS, ...(() => { try { return [realpathSync.native(SCHEMAS)]; } catch { return []; } })()];
 const VERSION = '0.1.0'; // the plugin's version (.claude-plugin/plugin.json)
 // The MCP revisions this server speaks, newest first. Tools, progress and cancellation work the same in all of them.
 // 2025-03-26 also lets a client send several messages as one JSON array (a batch), which this server takes in any.
@@ -343,18 +346,21 @@ function below(dir, p) {
   return rel;
 }
 // Where p is, by its name: in a folder (named either way), or one of the files. Returns the real path to start from and
-// the names after it.
+// the names after it. When folders are inside one another, the nearest one counts, whatever their order: a folder
+// named inside another (a hidden one, say) is used as given.
 function byName(p, at, { filesToo = true, realOnly = false } = {}) {
+  let found = null;
   for (const f of at.folders) {
     for (const form of realOnly ? [f.real] : [f.real, f.given]) {
       const rel = below(form, p);
-      if (rel !== null) return { base: f.real, parts: rel ? rel.split(path.sep) : [], folder: true };
+      const parts = rel ? rel.split(path.sep) : [];
+      if (rel !== null && (!found || parts.length < found.parts.length)) found = { base: f.real, parts, folder: true };
     }
   }
-  if (filesToo) {
+  if (filesToo && !(found && !found.parts.length)) {
     for (const f of at.files) for (const form of realOnly ? [f.real] : [f.real, f.given]) if (below(form, p) === '') return { base: f.real, parts: [], folder: false };
   }
-  return null;
+  return found;
 }
 
 function fullPath(p, at, what) {
@@ -445,23 +451,32 @@ function allowedTarget(p, at, what) {
   return target;
 }
 // A schema a call names: a file in the folders when there is one by that name, else (as ask_gemini.mjs does) a bundled
-// one, by its name. A path that is outside or hidden is refused, even when a bundled schema has its name.
+// one, by its name: a name alone, a path in the folders that is not there, or a path in the bundled schemas' own
+// folder. Any other path that is outside or hidden is refused, even when a bundled schema has its name (it may be a
+// changed copy of it).
 function schemaFile(value, at) {
-  if (!value.trim()) throw new CallError('schema: give a JSON Schema, the path of a .json file, or the name of a bundled schema');
-  let inside = false;
-  if (at.folders.length || at.files.length) {
-    const full = fullPath(value, at, 'the schema');
-    inside = Boolean(byName(full, at));
-    if (inside) {
-      try { return allowedFile(value, at, 'the schema'); } catch (e) { if (!/ (?:not found|is not a file): /.test(e.message)) throw e; }
-    }
+  const given = value.trim();
+  if (!given) throw new CallError('schema: give a JSON Schema, the path of a .json file, or the name of a bundled schema');
+  const named = at.folders.length > 0 || at.files.length > 0;
+  const full = named ? fullPath(given, at, 'the schema') : path.resolve(given);
+  const inside = named && Boolean(byName(full, at));
+  if (inside) {
+    try { return allowedFile(given, at, 'the schema'); } catch (e) { if (!/ (?:not found|is not a file): /.test(e.message)) throw e; }
   }
-  const name = path.basename(value.trim());
+  const name = path.basename(given);
+  const ours = !/[\\/]/.test(given) || SCHEMA_FOLDERS.some((dir) => below(dir, path.dirname(full)) === '');
+  let bundled = null;
   for (const candidate of [name, `${name}.schema.json`, `${name}.json`]) {
     const file = path.join(SCHEMAS, candidate);
-    try { if (statSync(file).isFile()) return real(file); } catch { /* not this one */ }
+    try { if (!statSync(file).isFile()) continue; } catch { continue; }
+    bundled = candidate.replace(/(?:\.schema)?\.json$/, '');
+    if (inside || ours) return real(file);
   }
-  return allowedFile(value, at, 'the schema'); // says why it cannot be used
+  try {
+    return allowedFile(given, at, 'the schema'); // says why it cannot be used
+  } catch (e) {
+    throw bundled ? new CallError(`${e.message} A bundled schema is given by its name alone: ${bundled}.`) : e;
+  }
 }
 
 // --- Running the scripts -----------------------------------------------------------------------------------------------
