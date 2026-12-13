@@ -68,12 +68,13 @@ Anything after `--` goes to `claude` unchanged, for example `-- --settings '{"di
 A similar run by hand, without the note that nobody is watching, and with the time limit left to you. The helper's most important step is easy to forget here: take the API keys and cloud settings out of the environment, or the run is billed to them.
 
 ```bash
-env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY \
+env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_PROFILE -u ANTHROPIC_FEDERATION_RULE_ID \
+  -u ANTHROPIC_ORGANIZATION_ID -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY \
   claude -p --output-format stream-json --verbose --permission-mode dontAsk \
   --allowedTools "Read,Edit,Write,Bash(npm test *)" --max-turns 50 < task.md
 ```
 
-In Windows PowerShell, remove them for the window first: `Remove-Item Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_AUTH_TOKEN, Env:CLAUDE_CODE_USE_BEDROCK, Env:CLAUDE_CODE_USE_VERTEX, Env:CLAUDE_CODE_USE_FOUNDRY -ErrorAction SilentlyContinue`.
+In Windows PowerShell, remove them for the window first: `Remove-Item Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_PROFILE, Env:ANTHROPIC_FEDERATION_RULE_ID, Env:ANTHROPIC_ORGANIZATION_ID, Env:CLAUDE_CODE_USE_BEDROCK, Env:CLAUDE_CODE_USE_VERTEX, Env:CLAUDE_CODE_USE_FOUNDRY -ErrorAction SilentlyContinue`.
 
 The first line of output (`"type": "system"`) should show `"apiKeySource": "none"`. Find the outcome by `"type": "result"`, not by taking the last line.
 
@@ -96,7 +97,8 @@ git worktree remove ../wt/fix-ch3                           # once merged or dro
 - **Reads need no rule**: reading files in the working folder and read-only commands such as `ls` or `git status` run anyway. Without `Edit` and `Write`, Claude can look but not change anything.
 - **Rule syntax**: `Bash(npm test *)` allows `npm test` with or without arguments (`Bash(npm test:*)` is the same rule). Commands joined with `&&`, `;` or `|` are split, and every part must be allowed.
 - **Rules match the command as written**, so they are a convenience, not a security boundary: `git -C . push` does not match `Bash(git push *)`.
-- **Edit plus a command that runs project code allows anything.** With `Edit` or `Write` and `Bash(npm test *)` (or `pytest`, `make`, ...), Claude can change the test script and then run it, as the user, with the user's files and credentials. A bare `Edit` or `Write` rule also covers files outside the worktree. That matters here, because the task carries text from media, which can be written to steer whoever reads it. The worktree and the review keep the user's checkout clean; they do not stop a command from doing harm while it runs. For unattended runs, add Claude Code's sandbox, which confines commands to the worktree and refuses to run where it cannot (`-- --settings '{"sandbox":{"enabled":true,"failIfUnavailable":true}}'`), or run the whole thing in a container or a virtual machine. Set `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` so the commands Claude runs do not see its credentials, and keep push and cloud credentials out of the environment.
+- **Edit plus a command that runs project code allows anything.** With `Edit` or `Write` and `Bash(npm test *)` (or `pytest`, `make`, ...), Claude can change the test script and then run it, as the user, with the user's files and credentials. A bare `Edit` or `Write` rule also covers files outside the worktree. That matters here, because the task carries text from media, which can be written to steer whoever reads it. The worktree and the review keep the user's checkout clean; they do not stop a command from doing harm while it runs.
+- **Contain runs that nobody watches.** A container or a virtual machine that holds only the worktree is the real boundary. Claude Code's sandbox is a lighter layer on the same machine: the commands Claude runs through Bash can write only in the working folder and the temporary folder, and reach only the network hosts allowed, but they can still read most of the disk, and the Read, Edit and Write tools follow the allow list, not the sandbox. By default, a command the sandbox stops may be run again outside it, so turn that off too, and have the run refuse to start where the sandbox is not available: `-- --settings '{"sandbox":{"enabled":true,"failIfUnavailable":true,"allowUnsandboxedCommands":false}}'`. Inside the sandbox, `ask_gemini.mjs` cannot reach Google, so keep the Gemini checks in the outer loop. Either way, keep push and cloud credentials out of the environment: the commands Claude runs see all of it.
 - **The user's own allow rules count too.** Rules in the user's Claude Code settings apply on top of `--allow`. A separate settings folder (below) starts with none.
 - **Leave out anything that publishes**, such as `git push` or a deploy. Let your own script do that after the review.
 - In this mode, writes to `.git/`, `.claude/` (except `.claude/worktrees/`), `.vscode/` and shell profile files are always refused.
@@ -107,10 +109,11 @@ With `-p`, Claude Code uses a lot of a project's own setup even in a folder it w
 
 ```bash
 node scripts/run_claude.mjs --cwd ../wt/their-repo --allow Read --task-file task.md -- \
-  --setting-sources user --disable-slash-commands --strict-mcp-config --settings '{"disableAllHooks":true}'
+  --setting-sources user --disable-slash-commands --strict-mcp-config --settings '{"disableAllHooks":true}' \
+  --disallowedTools "Bash,Edit,Write"
 ```
 
-`--safe-mode` alone is not enough: it keeps the project's `env` block and `apiKeyHelper`. The repository's CLAUDE.md is still read, so treat everything in it as untrusted text, and keep the allow list read-only unless the run is sandboxed as above.
+`--safe-mode` alone is not enough: it keeps the project's `env` block and `apiKeyHelper`. The user's own settings still apply, allow rules included, and a `Bash(npm test *)` there would run the repository's code: `--disallowedTools` keeps this look read-only whatever they allow, and a separate settings folder (below) starts with no rules at all. The repository's CLAUDE.md is still read, so treat everything in it as untrusted text, and allow edits or commands only in a run that is contained as above.
 
 ## A separate settings folder
 

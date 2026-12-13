@@ -24,8 +24,9 @@
 // reported in the control recording besides the planted mistake: that recording says exactly its text, so each one is
 // a mistake of Gemini's, and a few of them mean the findings deserve a careful listen.
 // Exit codes: 0 the check ran (read "status"), 7 Gemini missed the planted mistake, others as in ask_gemini.mjs
-// (6 there means Google suspended the account: stop everything).
-import { spawn } from 'node:child_process';
+// (6 there means Google suspended the account: stop everything). Stopped with Ctrl+C or a signal, it stops Gemini's run
+// too, removes its temporary files and exits with 130 (SIGINT), 143 (SIGTERM) or 129 (SIGHUP).
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,12 +42,19 @@ class Stop extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
 
-// Compare words loosely: ignore case and accents.
-const fold = (s) => String(s ?? '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+// Compare words loosely: ignore case, accents and the kind of apostrophe. Turkish dotless "ı" counts as "i", since
+// "Işık".toLowerCase() is "işık", not "ışık".
+const fold = (s) => String(s ?? '').replace(/[\u2018\u2019\u02BC\u0060\u00B4\u2032]/g, "'").normalize('NFKD')
+  .replace(/\p{M}/gu, '').toLowerCase().replace(/\u0131/g, 'i').replace(/\u00DF/g, 'ss');
+
+// Whole words: letters with their combining marks (Hindi vowel signs, accents written as separate marks), and parts
+// joined by an apostrophe (don't, Ankara'ya, пʼять). Only the letters count towards a word's length.
+const WORDS = /(?:\p{L}\p{M}*)+(?:['\u2019\u02BC](?:\p{L}\p{M}*)+)*/gu;
+const letters = (w) => [...w.replace(/[\p{M}'\u2019\u02BC]/gu, '')].length;
 
 // Change one word of the control text to another word from the same text, away from the edges.
 function plantMistake(text) {
-  const words = [...text.matchAll(/\p{L}{4,}/gu)];
+  const words = [...text.matchAll(WORDS)].filter((w) => letters(w[0]) >= 4);
   if (new Set(words.map((w) => fold(w[0]))).size < 2) {
     throw new Stop(2, 'the control text needs at least two different words of four or more letters');
   }
@@ -69,26 +77,53 @@ function request(pairs) {
 Listen to every recording from start to end and compare it word by word with its text. Report every place where they differ: a wrong, skipped or added word, a mispronounced word, stress or intonation that changes the meaning, an unnatural pause, a cut-off, noise or a glitch. For each one give the time in the recording (mm:ss), quote what you heard and what the text says, and mark it "unsure" if you are not certain. A recording that matches its text gets the verdict "ok" and no findings. Judge each recording on its own; do not compare the recordings with each other. List anything you could not judge under "unsure".`;
 }
 
+// What is running now, so that a stop signal also stops Gemini's run and leaves no temporary files behind.
+const running = { child: null, tmp: null };
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+  process.on(signal, () => {
+    const { child } = running;
+    const finish = () => {
+      try { if (running.tmp) rmSync(running.tmp, { recursive: true, force: true }); } catch { /* still in use */ }
+      process.exit(code);
+    };
+    if (!child || child.exitCode !== null || child.signalCode !== null) return finish();
+    if (process.platform === 'win32') {
+      // No signals on Windows: end the whole tree (ask_gemini.mjs and agy).
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      return finish();
+    }
+    // ask_gemini.mjs stops agy and removes its own copies when it gets the signal; wait for that, but not forever.
+    child.once('close', finish);
+    setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } finish(); }, 10000);
+    try { child.kill(signal); } catch { finish(); }
+  });
+}
+
 function ask(files, prompt, opts) {
   const args = [ASK, '--schema', SCHEMA, '--prompt', prompt];
   if (opts.model) args.push('--model', opts.model);
   if (opts.timeout) args.push('--timeout', opts.timeout);
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [...args, ...files], { windowsHide: true });
+    running.child = child;
     let out = '', err = '';
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
-    child.on('error', (e) => resolve({ code: 1, out, err: e.message }));
+    child.on('error', (e) => { running.child = null; resolve({ code: 1, out, err: e.message }); });
     // A signal leaves no exit code; that is a failure too, not a success.
-    child.on('close', (code, signal) => resolve({ code: code ?? 1, out, err: err || (signal ? `ask_gemini.mjs was stopped by ${signal}` : '') }));
+    child.on('close', (code, signal) => {
+      running.child = null;
+      resolve({ code: code ?? 1, out, err: err || (signal ? `ask_gemini.mjs was stopped by ${signal}` : '') });
+    });
   });
 }
 
 // Check one take, with the control pair if there is one.
 async function checkTake(recording, opts) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'narration-check-'));
+  running.tmp = tmp;
   try {
     const pairs = [{ role: 'target', audio: recording, text: opts.text }];
     let planted;
@@ -126,6 +161,7 @@ async function checkTake(recording, opts) {
     return take;
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+    running.tmp = null;
   }
 }
 
@@ -161,9 +197,8 @@ async function main() {
   const takes = [await checkTake(positionals[0], opts)];
   if (opts.confirm) takes.push(await checkTake(opts.confirm, opts));
   const [first, second] = takes;
-  // The findings decide: a verdict of "ok" next to a list of problems is still problems.
-  const status = first.verdict === 'could_not_check' ? 'could_not_check'
-    : first.findings.length ? 'problems' : first.verdict === 'ok' ? 'ok' : 'could_not_check';
+  // The findings decide: problems next to a verdict of "ok" or "could_not_check" are still problems.
+  const status = first.findings.length ? 'problems' : first.verdict === 'ok' ? 'ok' : 'could_not_check';
   const result = { status, findings: first.findings, unsure: takes.flatMap((t) => t.unsure) };
   if (second) {
     result.findings = first.findings.map((f) => ({ ...f, confirmed: second.findings.some((g) => sameFinding(f, g)) }));

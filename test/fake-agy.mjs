@@ -215,14 +215,21 @@ switch (mode) {
   case 'narration-deaf': {
     // A perfect listener: recordings come in (recording, text) pairs, and FAKE_SPOKEN maps a recording's content to
     // the words it really says. Every word that differs from the text is reported. 'narration-deaf' hears nothing wrong.
+    // Like Gemini, it may quote words a little differently: in lower case for the locale in FAKE_QUOTE_LOWER, or with
+    // the apostrophe in FAKE_QUOTE_APOSTROPHE.
     const spoken = JSON.parse(process.env.FAKE_SPOKEN);
+    const quote = (w) => {
+      let q = process.env.FAKE_QUOTE_LOWER ? w.toLocaleLowerCase(process.env.FAKE_QUOTE_LOWER) : w;
+      if (process.env.FAKE_QUOTE_APOSTROPHE) q = q.replace(/['\u2019\u02BC]/g, process.env.FAKE_QUOTE_APOSTROPHE);
+      return q;
+    };
     const names = readdirSync('.').sort();
     const files = [];
     for (let i = 0; i + 1 < names.length; i += 2) {
       const said = (spoken[readFileSync(names[i], 'utf8')] || '').split(/\s+/);
       const written = readFileSync(names[i + 1], 'utf8').trim().split(/\s+/);
       const findings = mode === 'narration-deaf' ? [] : said.flatMap((w, j) => (w === written[j] ? []
-        : [{ time: `00:${String(j).padStart(2, '0')}`, category: 'wrong_word', heard: w, expected: written[j] || '', certainty: 'sure' }]));
+        : [{ time: `00:${String(j).padStart(2, '0')}`, category: 'wrong_word', heard: quote(w), expected: quote(written[j] || ''), certainty: 'sure' }]));
       files.push({ file: names[i], findings, verdict: findings.length ? 'problems' : 'ok' });
     }
     console.log(envelope({ structured_output: { files, unsure: [] } }));
@@ -234,10 +241,11 @@ switch (mode) {
     setTimeout(() => {}, 500);
     break;
   case 'narration-says-ok': {
-    // Reports every recording as "ok" while listing a finding for it.
+    // Gives every recording the verdict FAKE_VERDICT ("ok" if unset) while listing a finding for it.
     const names = readdirSync('.').sort().filter((_, i) => i % 2 === 0);
     const finding = { time: '00:02', category: 'wrong_word', heard: 'gray', expected: 'pale', certainty: 'unsure' };
-    console.log(envelope({ structured_output: { files: names.map((file) => ({ file, findings: [finding], verdict: 'ok' })), unsure: [] } }));
+    const verdict = process.env.FAKE_VERDICT || 'ok';
+    console.log(envelope({ structured_output: { files: names.map((file) => ({ file, findings: [finding], verdict })), unsure: [] } }));
     break;
   }
   default:

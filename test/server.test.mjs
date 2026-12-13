@@ -2,11 +2,12 @@
 //   node --test test/server.test.mjs
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -19,6 +20,9 @@ after(() => {
   rmSync(work, { recursive: true, force: true });
 });
 
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const BILLED = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
+  'ANTHROPIC_ORGANIZATION_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
 const REVIEW = { summary: 'A short demo.', moments: [{ time: '00:12', what: 'Intro', problem: 'The first word is cut off.' }] };
 
 // Starts the panel and resolves with its port, the key from the link it prints, and `api` to call it with that key.
@@ -102,7 +106,7 @@ test('judges the file a link points to, not the name of the link', { skip: proce
 });
 
 test('asks Claude for tasks with no tools, from a private empty folder, with the report on standard input', async () => {
-  const { api, child } = await startServer({ ANTHROPIC_API_KEY: 'sk-test', ANTHROPIC_AUTH_TOKEN: 'tok-test' });
+  const { api, child } = await startServer(Object.fromEntries(BILLED.map((name) => [name, 'set'])));
   const r = await api({ url: '/api/tasks', body: { report: REVIEW } });
   assert.equal(r.status, 200, r.text);
   assert.equal(r.json.tasks, '1. Fix the cut-off intro (00:12)');
@@ -115,8 +119,7 @@ test('asks Claude for tasks with no tools, from a private empty folder, with the
   assert.match(path.basename(claude.cwd), /^claumini-text-only-\w+$/, 'a new folder at each start, not a fixed name');
   if (process.platform !== 'win32') assert.equal(statSync(claude.cwd).mode & 0o777, 0o700);
   assert.ok(claude.input.includes('The first word is cut off.'));
-  assert.equal(claude.apiKey, false, 'an API key in the environment would be billed instead of the plan');
-  assert.equal(claude.authToken, false);
+  assert.deepEqual(claude.billed, [], 'these would bill an API key or a cloud account instead of the plan');
   // Windows has no SIGTERM: kill() ends the process at once, before it can tidy up.
   if (process.platform !== 'win32') {
     const stopped = new Promise((resolve) => child.once('exit', resolve));
@@ -124,6 +127,23 @@ test('asks Claude for tasks with no tools, from a private empty folder, with the
     await stopped;
     assert.equal(existsSync(claude.cwd), false, 'the folder goes when the server stops');
   }
+});
+
+test('stopping the server stops a running review and removes its copies', { skip: process.platform === 'win32' && 'Windows has no signals' }, async () => {
+  const runs = path.join(work, 'runs-stop'), pidFile = path.join(work, 'helper.pid');
+  const { api, child } = await startServer({ FAKE_AGY_MODE: 'hang', FAKE_AGY_PIDFILE: pidFile, CLAUMINI_TMP: runs });
+  const clip = path.join(work, 'long clip.mp4');
+  writeFileSync(clip, 'not really a video');
+  api({ url: '/api/review', body: { path: clip } }).catch(() => { /* the server goes away mid-request */ });
+  for (let i = 0; i < 200 && !existsSync(pidFile); i++) await sleep(50);
+  assert.ok(existsSync(pidFile), 'agy started');
+  const stopped = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+  child.kill('SIGTERM');
+  assert.deepEqual(await stopped, { code: 143, signal: null });
+  assert.deepEqual(readdirSync(runs), [], 'the run folder and the lock are gone');
+  const helper = Number(readFileSync(pidFile, 'utf8'));
+  for (let i = 0; i < 40 && alive(helper); i++) await sleep(100);
+  assert.ok(!alive(helper), 'what agy started is stopped too');
 });
 
 test('shows what went wrong inside the Claude run', async () => {

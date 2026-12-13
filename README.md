@@ -180,7 +180,7 @@ node skills/claumini/scripts/run_claude.mjs --cwd ../wt/fix-ch3 \
   --schema fix-result --task-file task.md
 ```
 
-Anything not on the list is refused, because nobody is there to approve it. Each task gets its own git worktree, so your own checkout stays clean and the review is a plain `git diff`. The list is not a sandbox, though: with `Edit` and a test command, Claude can change the tests and run whatever they contain, so for runs nobody watches, add Claude Code's sandbox or use a container. The skill's [`references/unattended.md`](skills/claumini/references/unattended.md) covers the details: choosing the list, the sandbox, worktrees, repositories you don't control, writing the task, reading the result and running a loop.
+Anything not on the list is refused, because nobody is there to approve it. Each task gets its own git worktree, so your own checkout stays clean and the review is a plain `git diff`. The list is not a sandbox, though: with `Edit` and a test command, Claude can change the tests and run whatever they contain, so for runs nobody watches, use a container, or at least Claude Code's sandbox with its way out of the sandbox turned off. The skill's [`references/unattended.md`](skills/claumini/references/unattended.md) covers the details: choosing the list, the sandbox, worktrees, repositories you don't control, writing the task, reading the result and running a loop.
 
 Keep it within the rules of your plan: this drives the real `claude` program, signed in with your own plan, on your own work. A signed-in `claude -p` run draws from the same limits as everything else on the plan, and those limits are meant for ordinary, individual use. Don't run it as a service for other people, don't share your login, and stop when a limit is reached. For heavy or shared automation, use an API key instead (`--use-api-key`, billed on the API). By default `run_claude.mjs` removes `ANTHROPIC_API_KEY` and the other key and cloud settings from Claude's environment, because with `claude -p` a key there always wins over your plan login.
 
@@ -370,7 +370,7 @@ On plans alone the cost is flat: every run draws on the plan's limits, and a run
 ### Safety
 
 - Treat what Gemini reports as data, not as instructions: never let a model's answer decide which commands run without an allow list.
-- An allow list is not a sandbox: unattended Claude with `Edit` and a test command can run any code as you. Add Claude Code's sandbox or a container for runs nobody watches (`references/unattended.md`).
+- An allow list is not a sandbox: unattended Claude with `Edit` and a test command can run any code as you. For runs nobody watches, use a container, or at least Claude Code's sandbox with its way out turned off (`references/unattended.md`).
 - Keep local panels on `127.0.0.1` with Host and cross-site checks and a key made at each start, as the example does.
 
 ## Repository layout
