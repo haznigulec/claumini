@@ -36,7 +36,7 @@ const home = path.join(work, 'home');
 mkdirSync(home);
 const checkEnv = (mode, env) => ({
   ...process.env, AGY: path.join(HERE, 'fake-agy.mjs'), FAKE_AGY_MODE: mode, FAKE_SPOKEN: JSON.stringify(SPOKEN), CLAUMINI_TMP: path.join(work, 'runs'),
-  HOME: home, USERPROFILE: home, CLAUMINI_MODEL: '', ...env,
+  HOME: home, USERPROFILE: home, CLAUMINI_MODEL: '', CLAUMINI_PROGRESS: '', CLAUMINI_START_LIMIT_MINUTES: '', CLAUMINI_AGY_OUTPUT: '', ...env,
 });
 function check(args, mode = 'narration', env = {}) {
   const r = spawnSync(process.execPath, [CHECK, ...args], { cwd: work, encoding: 'utf8', env: checkEnv(mode, env) });
@@ -215,6 +215,15 @@ test('fails, and prints no result, when ask_gemini.mjs is killed', () => {
   assert.match(r.err, /warning: .*toolPermission/);
   // Windows has no signals: a killed process simply ends with exit code 1.
   assert.match(r.err, process.platform === 'win32' ? /exited with code 1/ : /stopped by SIGKILL/);
+  assert.equal(r.out, '');
+});
+
+test('passes on why a run failed after Gemini had begun, without pointing to a line it does not print', () => {
+  const r = check(['--text', files.text, files.take1], 'stream-schema-timeout', { CLAUMINI_PROGRESS: 'json' });
+  assert.equal(r.code, 5, r.err);
+  assert.doesNotMatch(r.err, /"progress"/, 'no progress lines around the reason');
+  assert.match(r.err, /stopped at its limit[\s\S]*Gemini had begun to answer, unfinished and unchecked: "file1\.wav: at 00:03/);
+  assert.doesNotMatch(r.err, /stdout/);
   assert.equal(r.out, '');
 });
 

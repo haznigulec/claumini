@@ -32,30 +32,46 @@ const PAID_ENV = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFIL
 // Also any newer CLAUDE_CODE_USE_ANTHROPIC_* switch. Names are compared without regard to case, as Windows does.
 const isPaid = (name) => PAID_ENV.includes(name.toUpperCase()) || /^CLAUDE_CODE_USE_ANTHROPIC_\w+$/i.test(name);
 
-// What the server has started, so that stopping the server also stops them: ask_gemini.mjs then stops agy and removes
-// its copies of the video. Once a stop signal has come, nothing new starts (not even a review that was waiting its
-// turn), and the server exits when the last of them has ended. A second signal ends them at once.
-const children = new Set();
-let stopping = null;
+// What the server has started, each with the way to ask it to stop, so that stopping the server stops them too.
+// ask_gemini.mjs runs with --stop-on-stdin-close: it stops when the server ends its standard input, on every system,
+// and then stops agy and removes its copies of the video. The system ends that input too when the server goes away in
+// any other way, even killed outright, so no review outlives the server (on Windows ask_gemini.mjs starts detached for
+// that: Node ends a killed program's other children with it). claude gets the stop signal (on Windows, which has no
+// signals, its whole tree ends at once). Once a stop signal has come, nothing new starts (not even a review that was
+// waiting its turn), and the server exits once the last of them has ended and its page has had the last line, or after
+// 10 seconds. A second signal hurries them: ask_gemini.mjs gets a stop signal, which ends agy at once and still removes
+// the copies (on Windows its whole tree ends, and the next run removes them), anything else ends at once, and the
+// server exits within 3 seconds. A third exits at once.
+const children = new Map();
+let stopping = null, signals = 0, open = 0; // open: requests that the page still waits on
 const endTree = (child) => spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-const exitWhenDone = () => { if (stopping !== null && children.size === 0) process.exit(stopping); };
+// Only while it has not exited: on Windows its process id may already belong to another program.
+const endNow = (child) => {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32') endTree(child); else { try { child.kill('SIGKILL'); } catch { /* gone */ } }
+};
+const exitWhenDone = () => { if (stopping !== null && children.size === 0 && open === 0) process.exit(stopping); };
 for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
   process.on(signal, () => {
-    if (stopping !== null) {
-      for (const child of children) { try { child.kill('SIGKILL'); } catch { /* gone */ } }
+    signals++;
+    if (signals > 2) {
+      for (const child of children.keys()) endNow(child);
       process.exit(stopping);
     }
-    stopping = code;
-    if (process.platform === 'win32') {
-      // No signals on Windows: end each whole tree (a .cmd runs under cmd.exe).
-      children.forEach(endTree);
-      process.exit(code);
+    if (signals === 2) {
+      for (const { again } of children.values()) again();
+      setTimeout(() => {
+        for (const child of children.keys()) endNow(child);
+        process.exit(stopping);
+      }, 3000);
+      return;
     }
-    for (const child of children) { try { child.kill(signal); } catch { /* gone */ } }
+    stopping = code;
+    for (const { askToStop } of children.values()) askToStop(signal);
     exitWhenDone();
     // Wait for them to tidy up, but not forever.
     setTimeout(() => {
-      for (const child of children) { try { child.kill('SIGKILL'); } catch { /* gone */ } }
+      for (const child of children.keys()) endNow(child);
       process.exit(code);
     }, 10000);
   });
@@ -68,29 +84,52 @@ const winQuote = (arg) => (/^[\w\-.:\\/=@]+$/.test(arg) ? arg : `"${arg.replace(
 
 // Start a command-line tool and collect its output. A .js/.mjs path runs with Node. On Windows anything but an .exe
 // (such as an npm-installed claude.cmd) can only start through cmd.exe, so it gets a quoted command line.
-function run(cmd, args, { input = '', cwd, env = process.env, timeoutMs = 30 * 60000 } = {}) {
+// onErrLine gets each line of stderr as it comes. Aborting `signal`, or the time limit, asks the tool to stop, and ends
+// it outright if it is still there 10 seconds later. stopsWhenInputEnds: the tool was given --stop-on-stdin-close, so
+// its standard input stays open (it gets no input) and ending it is how it is asked to stop.
+function run(cmd, args, { input = '', cwd, env = process.env, timeoutMs = 30 * 60000, onErrLine, signal, stopsWhenInputEnds = false } = {}) {
   if (stopping !== null) return Promise.resolve({ code: -1, out: '', err: 'the panel is stopping' });
   let file = cmd, argv = args, shell = false;
   if (/\.[cm]?js$/i.test(cmd)) { file = process.execPath; argv = [cmd, ...args]; }
   else if (process.platform === 'win32' && !/\.(exe|com)$/i.test(cmd)) { file = [cmd, ...args].map(winQuote).join(' '); argv = []; shell = true; }
   return new Promise((resolve) => {
-    const child = spawn(file, argv, { cwd, env, shell, windowsHide: true });
-    children.add(child);
-    let out = '', err = '';
+    // On Windows ask_gemini.mjs starts detached, so that it outlives a server that is killed and cleans up (see above).
+    const child = spawn(file, argv, { cwd, env, shell, windowsHide: true, detached: stopsWhenInputEnds && process.platform === 'win32' });
+    // On Windows the child may be cmd.exe, so end the whole tree or the real program keeps running.
+    const askToStop = stopsWhenInputEnds ? () => child.stdin.end()
+      : (sig = 'SIGTERM') => { if (process.platform === 'win32') endTree(child); else { try { child.kill(sig); } catch { /* gone */ } } };
+    // Asked a second time: ask_gemini.mjs ends agy at once on a stop signal and still removes its copies.
+    const again = stopsWhenInputEnds && process.platform !== 'win32' ? () => { try { child.kill('SIGTERM'); } catch { /* gone */ } } : () => endNow(child);
+    children.set(child, { askToStop, again });
+    let out = '', err = '', partLine = '', hard = null;
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => { out += d; });
-    child.stderr.on('data', (d) => { err += d; });
+    child.stderr.on('data', (d) => {
+      err += d;
+      if (!onErrLine) return;
+      partLine += d;
+      for (let nl = partLine.indexOf('\n'); nl >= 0; nl = partLine.indexOf('\n')) {
+        onErrLine(partLine.slice(0, nl));
+        partLine = partLine.slice(nl + 1);
+      }
+    });
+    const stopIt = () => {
+      if (hard) return;
+      askToStop();
+      hard = setTimeout(() => endNow(child), 10000);
+    };
+    if (signal) {
+      if (signal.aborted) stopIt();
+      else signal.addEventListener('abort', stopIt, { once: true });
+    }
     child.stdin.on('error', () => {});
-    child.stdin.end(input);
-    // On Windows the child may be cmd.exe, so end the whole tree or the real program keeps running.
-    const timer = setTimeout(() => {
-      if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill());
-      else child.kill();
-    }, timeoutMs);
+    if (!stopsWhenInputEnds) child.stdin.end(input);
+    const timer = setTimeout(stopIt, timeoutMs);
     // Without this handler a missing program would crash the whole server.
-    child.on('error', (e) => { children.delete(child); clearTimeout(timer); resolve({ code: -1, out, err: `${err}${e.message}` }); exitWhenDone(); });
-    child.on('close', (code) => { children.delete(child); clearTimeout(timer); resolve({ code, out, err }); exitWhenDone(); });
+    const forget = () => { children.delete(child); clearTimeout(timer); clearTimeout(hard); if (signal) signal.removeEventListener('abort', stopIt); };
+    child.on('error', (e) => { forget(); resolve({ code: -1, out, err: `${err}${e.message}` }); exitWhenDone(); });
+    child.on('close', (code) => { forget(); resolve({ code, out, err }); exitWhenDone(); });
   });
 }
 
@@ -102,11 +141,29 @@ function oneAtATime(job) {
   return result;
 }
 
-async function review(file) {
-  const r = await run(process.execPath, [ASK, '--schema', SCHEMA, '--prompt',
-    'Watch this video. Summarize it in two sentences, then list the notable moments with their time (mm:ss). For each moment, add a problem if something looks wrong or confusing.', file]);
-  if (r.code !== 0) throw new Error(r.err.trim().slice(-500) || 'Gemini did not answer');
-  return JSON.parse(r.out).answer;
+// ask_gemini.mjs's progress lines (--progress-json): one JSON object per line on stderr, with a "progress" field.
+const progressOf = (line) => {
+  if (!line.startsWith('{')) return null;
+  try { const v = JSON.parse(line); return v && typeof v.progress === 'string' ? v : null; } catch { return null; }
+};
+
+// Gemini watches the video. onProgress gets what it is doing; the result is {report, tools} or {error, partial}.
+async function review(file, onProgress, signal) {
+  const r = await run(process.execPath, [ASK, '--progress-json', '--stop-on-stdin-close', '--schema', SCHEMA, '--prompt',
+    'Watch this video. Summarize it in two sentences, then list the notable moments with their time (mm:ss). For each moment, add a problem if something looks wrong or confusing.', file],
+  { signal, stopsWhenInputEnds: true, onErrLine: (line) => { const v = progressOf(line); if (v) onProgress(v); } });
+  // One JSON line on stdout at most: the answer ({"ok": true, ...}), or what went wrong after Gemini had begun to
+  // answer, with what it had written ({"ok": false, "error", "partial", ...}).
+  let out = null;
+  try { out = JSON.parse(r.out.trim().split('\n').pop()); } catch { /* nothing came */ }
+  if (out && out.ok === true && out.answer != null) return { report: out.answer, ...(Array.isArray(out.tools) ? { tools: out.tools } : {}) };
+  const partial = out && out.ok === false && typeof out.partial === 'string' ? { partial: out.partial } : {};
+  // A review that was stopped says so plainly: its own message speaks of signals and standard input.
+  if (stopping !== null || [129, 130, 143].includes(r.code)) return { error: stopping !== null ? 'The panel was stopped.' : 'Stopped.', ...partial };
+  if (out && out.ok === false && typeof out.error === 'string') return { error: out.error.slice(0, 3000), ...partial };
+  // Otherwise the reason is on stderr, between the progress lines.
+  const said = r.err.split('\n').filter((line) => !progressOf(line)).join('\n').trim();
+  return { error: said.slice(-1500) || 'Gemini did not answer' };
 }
 
 async function tasks(report) {
@@ -130,14 +187,16 @@ async function tasks(report) {
   return answer.result.trim();
 }
 
+const HEADERS = {
+  'x-content-type-options': 'nosniff',
+  // No other site may frame this page or load anything into it.
+  'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+};
+let reviews = 0; // running or waiting their turn
+
 const server = http.createServer(async (req, res) => {
   const send = (code, body, type = 'application/json') => {
-    res.writeHead(code, {
-      'content-type': type,
-      'x-content-type-options': 'nosniff',
-      // No other site may frame this page or load anything into it.
-      'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-    });
+    res.writeHead(code, { 'content-type': type, ...HEADERS });
     res.end(type === 'application/json' ? JSON.stringify(body) : body);
   };
   // Only this machine, by name: a page on another site that points its own domain at 127.0.0.1 is refused.
@@ -154,8 +213,14 @@ const server = http.createServer(async (req, res) => {
   if (given.length !== KEY.length || !timingSafeEqual(given, KEY)) {
     return send(403, { error: 'open the panel with the link the server printed when it started (it ends with #t=...)' });
   }
+  // Counted until its answer is out: a server that is stopping exits only once the page has its last line.
+  open++;
+  let counted = true;
+  const done = () => { if (counted) { counted = false; open--; exitWhenDone(); } };
+  res.on('finish', done);
+  res.on('close', done);
   let body = '';
-  for await (const chunk of req) body += chunk;
+  try { for await (const chunk of req) body += chunk; } catch { return res.destroy(); } // the page broke off sending
   try {
     const b = JSON.parse(body || '{}');
     if (req.url === '/api/review') {
@@ -167,11 +232,31 @@ const server = http.createServer(async (req, res) => {
       // The video formats agy documents; convert anything else (such as .mkv) to .mp4 with ffmpeg first.
       if (!/\.(mp4|mov|webm|avi)$/i.test(file)) return send(400, { error: 'give the path of a video file (.mp4, .mov, .webm or .avi)' });
       if (!statSync(file).isFile()) return send(400, { error: `not a file: ${given}` });
-      return send(200, await oneAtATime(() => review(file)));
+      // The answer is a stream of JSON lines: what Gemini is doing while it works, then {report, tools} or
+      // {error, partial}. When the page goes away or presses Stop, the review stops too, or never starts if it was
+      // still waiting its turn: nobody would see the result.
+      res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store', ...HEADERS });
+      const line = (v) => { if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(v)}\n`); };
+      const gone = new AbortController();
+      res.on('close', () => { if (!res.writableFinished) gone.abort(); });
+      if (reviews > 0) line({ progress: 'queued' });
+      reviews++;
+      let result;
+      try {
+        result = await oneAtATime(() => (gone.signal.aborted ? { error: 'stopped' } : review(file, line, gone.signal)));
+      } catch (e) {
+        result = { error: String((e && e.message) || e) };
+      } finally {
+        reviews--;
+      }
+      line(result);
+      return res.end();
     }
     if (req.url === '/api/tasks') return send(200, { tasks: await tasks(b.report) });
     return send(404, { error: 'not found' });
   } catch (e) {
+    // Once a review's stream has begun, its headers are out: end it instead.
+    if (res.headersSent) return res.end();
     return send(500, { error: String((e && e.message) || e) });
   }
 });

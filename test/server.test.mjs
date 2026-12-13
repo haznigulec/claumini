@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -33,6 +34,7 @@ function startServer(env) {
     const child = spawn(process.execPath, [SERVER], {
       env: {
         ...process.env, PORT: '0', CLAUMINI_TMP: path.join(work, 'runs'), HOME: home, USERPROFILE: home, CLAUMINI_MODEL: '',
+        CLAUMINI_PROGRESS: '', CLAUMINI_START_LIMIT_MINUTES: '', CLAUMINI_AGY_OUTPUT: '',
         AGY: path.join(HERE, 'fake-agy.mjs'), FAKE_AGY_ANSWER: JSON.stringify(REVIEW),
         CLAUDE: path.join(HERE, 'fake-claude.mjs'), FAKE_CLAUDE_LOG: claudeLog, ...env,
       },
@@ -52,16 +54,36 @@ function startServer(env) {
   });
 }
 
-function call(port, { method = 'POST', url, body, headers = {} }) {
+// Notes the name of every Node program the panel starts (Node loads this script first, through NODE_OPTIONS), so a
+// test can count the reviews that began. Each such program, the panel included, adds a line to the log.
+function noteStarts(name) {
+  const notes = path.join(work, `${name}-starts.log`), preload = path.join(work, `${name}-note.cjs`);
+  writeFileSync(preload, `require('node:fs').appendFileSync(${JSON.stringify(notes)}, require('node:path').basename(process.argv[1] || '') + '\\n');\n`);
+  const count = (script) => (existsSync(notes) ? readFileSync(notes, 'utf8').split('\n').filter((n) => n === script).length : 0);
+  return { env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }, count };
+}
+
+function call(port, { method = 'POST', url, body, headers = {}, onLine }) {
   return new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, method, path: url, headers: { 'content-type': 'application/json', ...headers } }, (res) => {
-      let text = '';
+      let text = '', seen = 0;
       res.setEncoding('utf8');
-      res.on('data', (d) => { text += d; });
+      res.on('data', (d) => {
+        text += d;
+        // A review answers with JSON lines as they come.
+        for (let nl = text.indexOf('\n', seen); onLine && nl >= 0; nl = text.indexOf('\n', seen)) {
+          onLine(JSON.parse(text.slice(seen, nl)), req);
+          seen = nl + 1;
+        }
+      });
+      // A server that exits halfway through its answer fails the test at once.
+      res.on('error', reject);
+      res.on('close', () => { if (!res.complete) reject(new Error('the answer was cut off')); });
       res.on('end', () => {
         let json = null;
-        try { json = JSON.parse(text); } catch { /* the page itself is HTML */ }
-        resolve({ status: res.statusCode, text, json, headers: res.headers });
+        try { json = JSON.parse(text); } catch { /* the page itself is HTML, a review is JSON lines */ }
+        const lines = /^\{.*\}\n/.test(text) ? text.trim().split('\n').map((l) => JSON.parse(l)) : [];
+        resolve({ status: res.statusCode, text, json, lines, headers: res.headers });
       });
     });
     req.on('error', reject);
@@ -92,15 +114,77 @@ test('serves the page, and refuses other hosts, other sites and calls without th
   assert.notEqual(other.key, key, 'each start makes a new key');
 });
 
-test('reviews a video through ask_gemini, accepting a quoted path', async () => {
+test('reviews a video through ask_gemini, accepting a quoted path, and streams what Gemini does', async () => {
   const { api } = await startServer();
   const clip = path.join(work, 'my clip.mp4');
   writeFileSync(clip, 'not really a video');
   const r = await api({ url: '/api/review', body: { path: `"${clip}"` } });
   assert.equal(r.status, 200, r.text);
-  assert.deepEqual(r.json, REVIEW);
+  assert.match(r.headers['content-type'], /^application\/x-ndjson/);
+  assert.match(r.headers['content-security-policy'], /frame-ancestors 'none'/);
+  const last = r.lines.at(-1);
+  assert.deepEqual(last, { report: REVIEW, tools: [{ tool: 'read_file', input: 'file1.mp4' }] });
+  const kinds = r.lines.slice(0, -1).map((l) => l.progress);
+  assert.deepEqual([...new Set(kinds)], ['starting', 'started', 'tool', 'writing', 'answered'], kinds.join());
   assert.equal((await api({ url: '/api/review', body: { path: path.join(work, 'notes.txt') } })).status, 400);
   assert.equal((await api({ url: '/api/review', body: { path: path.join(work, 'missing.mp4') } })).status, 400);
+});
+
+test('a review that fails says why, with what Gemini had written before it stopped', async () => {
+  const { api } = await startServer({ FAKE_AGY_MODE: 'stream-crash' });
+  const clip = path.join(work, 'crash.mp4');
+  writeFileSync(clip, 'not really a video');
+  const r = await api({ url: '/api/review', body: { path: clip } });
+  assert.equal(r.status, 200, r.text);
+  const last = r.lines.at(-1);
+  assert.match(last.error, /no JSON answer/);
+  assert.doesNotMatch(last.error, /"progress"|stdout/, 'progress lines, and the pointer to stdout, are not part of the message');
+  assert.equal(last.partial, 'Two problems so far: at 00:03 "pear" is read as "bear", and at 00:09');
+  assert.equal(last.report, undefined);
+});
+
+test('stops the review when the page goes away, and never starts one that was waiting its turn', async () => {
+  const runs = path.join(work, 'runs-gone'), calls = path.join(work, 'gone-agy-calls.jsonl'), pidFile = path.join(work, 'gone-helper.pid');
+  const starts = noteStarts('gone');
+  const { port, key } = await startServer({ FAKE_AGY_MODE: 'hang', FAKE_AGY_PIDFILE: pidFile, FAKE_AGY_CALLS: calls, CLAUMINI_TMP: runs, ...starts.env });
+  const clip = path.join(work, 'gone.mp4');
+  writeFileSync(clip, 'not really a video');
+  const ignore = () => { /* the request is dropped on purpose */ };
+  const seen = [];
+  let first, second;
+  call(port, { url: '/api/review', body: { path: clip }, headers: { 'x-panel': key }, onLine: (v, req) => { seen.push(v.progress); first = req; } }).catch(ignore);
+  for (let i = 0; i < 200 && !existsSync(pidFile); i++) await sleep(50);
+  assert.ok(existsSync(pidFile), 'agy started');
+  call(port, { url: '/api/review', body: { path: clip }, headers: { 'x-panel': key }, onLine: (v, req) => { if (v.progress === 'queued') second = req; } }).catch(ignore);
+  for (let i = 0; i < 100 && !second; i++) await sleep(50);
+  assert.ok(second, 'the second review says it waits its turn');
+  second.destroy();
+  await sleep(200);
+  first.destroy();
+  const helper = Number(readFileSync(pidFile, 'utf8'));
+  for (let i = 0; i < 100 && alive(helper); i++) await sleep(100);
+  assert.ok(!alive(helper), 'what agy started is stopped');
+  await sleep(1000); // a review that wrongly started next would have reached agy by now
+  assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 1, 'only the first review ever reached agy');
+  assert.equal(starts.count('ask_gemini.mjs'), 1, 'the review that waited its turn never started');
+  for (let i = 0; i < 100 && readdirSync(runs).length; i++) await sleep(100);
+  assert.deepEqual(readdirSync(runs), [], 'no run folder or lock is left');
+});
+
+test('a panel that is killed outright leaves no review running and no copies behind', async () => {
+  const runs = path.join(work, 'runs-killed'), pidFile = path.join(work, 'killed-helper.pid');
+  const { api, child } = await startServer({ FAKE_AGY_MODE: 'hang', FAKE_AGY_PIDFILE: pidFile, CLAUMINI_TMP: runs });
+  const clip = path.join(work, 'killed.mp4');
+  writeFileSync(clip, 'not really a video');
+  api({ url: '/api/review', body: { path: clip } }).catch(() => { /* the server goes away mid-request */ });
+  for (let i = 0; i < 200 && !existsSync(pidFile); i++) await sleep(50);
+  assert.ok(existsSync(pidFile), 'agy started');
+  child.kill('SIGKILL');
+  const helper = Number(readFileSync(pidFile, 'utf8'));
+  for (let i = 0; i < 100 && alive(helper); i++) await sleep(100);
+  assert.ok(!alive(helper), 'what agy started is stopped');
+  for (let i = 0; i < 100 && readdirSync(runs).length; i++) await sleep(100);
+  assert.deepEqual(readdirSync(runs), [], 'no run folder or lock is left');
 });
 
 test('judges the file a link points to, not the name of the link', { skip: process.platform === 'win32' && 'links need extra rights on Windows' }, async () => {
@@ -142,24 +226,77 @@ test('stopping the server stops a running review and removes its copies', { skip
   const { api, child } = await startServer({ FAKE_AGY_MODE: 'hang', FAKE_AGY_PIDFILE: pidFile, CLAUMINI_TMP: runs });
   const clip = path.join(work, 'long clip.mp4');
   writeFileSync(clip, 'not really a video');
-  api({ url: '/api/review', body: { path: clip } }).catch(() => { /* the server goes away mid-request */ });
+  const review = api({ url: '/api/review', body: { path: clip } });
   for (let i = 0; i < 200 && !existsSync(pidFile); i++) await sleep(50);
   assert.ok(existsSync(pidFile), 'agy started');
   const stopped = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
   child.kill('SIGTERM');
   assert.deepEqual(await stopped, { code: 143, signal: null });
+  assert.deepEqual((await review).lines.at(-1), { error: 'The panel was stopped.' }, 'the page has its last line before the server exits');
   assert.deepEqual(readdirSync(runs), [], 'the run folder and the lock are gone');
   const helper = Number(readFileSync(pidFile, 'utf8'));
   for (let i = 0; i < 40 && alive(helper); i++) await sleep(100);
   assert.ok(!alive(helper), 'what agy started is stopped too');
 });
 
+test('a second stop signal ends a review whose agy is slow to stop at once, and still removes its copies', { skip: process.platform === 'win32' && 'Windows has no signals' }, async () => {
+  const runs = path.join(work, 'runs-twice'), pidFile = path.join(work, 'twice-agy.pid');
+  const { api, child } = await startServer({
+    FAKE_AGY_MODE: 'slow-to-stop', FAKE_AGY_STOP_MS: '8000', FAKE_AGY_PIDFILE: pidFile, FAKE_AGY_TIMES: path.join(work, 'twice-times.jsonl'), CLAUMINI_TMP: runs,
+  });
+  const clip = path.join(work, 'twice.mp4');
+  writeFileSync(clip, 'not really a video');
+  const review = api({ url: '/api/review', body: { path: clip } });
+  for (let i = 0; i < 200 && !existsSync(pidFile); i++) await sleep(50);
+  assert.ok(existsSync(pidFile), 'agy started');
+  const agy = Number(readFileSync(pidFile, 'utf8'));
+  const stopped = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+  const start = Date.now();
+  child.kill('SIGTERM');
+  await sleep(1500);
+  child.kill('SIGTERM');
+  assert.equal(await stopped, 143);
+  assert.ok(Date.now() - start < 4500, `took ${Date.now() - start} ms`);
+  assert.deepEqual((await review).lines.at(-1), { error: 'The panel was stopped.' });
+  for (let i = 0; i < 40 && alive(agy); i++) await sleep(100);
+  assert.ok(!alive(agy), 'agy is stopped');
+  assert.deepEqual(readdirSync(runs), [], 'the run folder and the lock are gone');
+});
+
+test('a stop after Gemini has answered still gives the page the report', { skip: process.platform === 'win32' && 'Windows has no signals' }, async () => {
+  const { api, child } = await startServer({ FAKE_AGY_MODE: 'linger', CLAUMINI_TMP: path.join(work, 'runs-answered') });
+  const clip = path.join(work, 'answered.mp4');
+  writeFileSync(clip, 'not really a video');
+  const stopped = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+  const r = await api({
+    url: '/api/review', body: { path: clip },
+    onLine: (v) => { if (v.progress === 'answered') child.kill('SIGTERM'); }, // agy lingers after its answer
+  });
+  assert.deepEqual(r.lines.at(-1).report, REVIEW);
+  assert.equal(await stopped, 143);
+});
+
+test('a request that breaks off while it is being sent does not bring the panel down', async () => {
+  const { port, key, api } = await startServer({});
+  await new Promise((resolve) => {
+    const socket = net.connect(port, '127.0.0.1', () => {
+      socket.write(`POST /api/review HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nx-panel: ${key}\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{"pa`);
+      setTimeout(() => { socket.destroy(); resolve(); }, 200);
+    });
+    socket.on('error', resolve);
+  });
+  await sleep(300);
+  const r = await api({ method: 'GET', url: '/' });
+  assert.equal(r.status, 200);
+});
+
 test('a stop signal starts nothing new: neither a review that waits its turn nor a late request', { skip: process.platform === 'win32' && 'Windows has no signals' }, async () => {
   const runs = path.join(work, 'runs-queue'), calls = path.join(work, 'queue-agy-calls.jsonl');
   const helperFile = path.join(work, 'queue-helper.pid'), claudeFile = path.join(work, 'queue-claude.pid');
+  const starts = noteStarts('queue');
   const { api, child } = await startServer({
     FAKE_AGY_MODE: 'hang', FAKE_AGY_PIDFILE: helperFile, FAKE_AGY_CALLS: calls, CLAUMINI_TMP: runs,
-    FAKE_CLAUDE_MODE: 'hang', FAKE_CLAUDE_PIDFILE: claudeFile,
+    FAKE_CLAUDE_MODE: 'hang', FAKE_CLAUDE_PIDFILE: claudeFile, ...starts.env,
   });
   const clip = path.join(work, 'queued.mp4');
   writeFileSync(clip, 'not really a video');
@@ -177,6 +314,7 @@ test('a stop signal starts nothing new: neither a review that waits its turn nor
   assert.equal(await stopped, 130);
   await sleep(1000); // anything started at the last moment would show up by now
   assert.equal(readFileSync(calls, 'utf8').trim().split('\n').length, 1, 'only the first review ever reached agy');
+  assert.equal(starts.count('ask_gemini.mjs'), 1, 'the review that waited its turn never started');
   assert.equal(Number(readFileSync(claudeFile, 'utf8')), firstClaude, 'no claude started after the signal');
   for (const pid of [Number(readFileSync(helperFile, 'utf8')), firstClaude]) {
     for (let i = 0; i < 40 && alive(pid); i++) await sleep(100);

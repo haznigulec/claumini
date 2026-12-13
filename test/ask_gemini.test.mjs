@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync,
-  writeFileSync,
+  chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
+  symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,13 +27,19 @@ after(() => rmSync(work, { recursive: true, force: true }));
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
+// Settings a developer may have in their own shell, which would change what these tests see.
+const CLEAN = { CLAUMINI_MODEL: '', CLAUMINI_PROGRESS: '', CLAUMINI_START_LIMIT_MINUTES: '', CLAUMINI_AGY_OUTPUT: '' };
+
+// A run that hangs fails its test within two minutes instead of holding the whole suite. `ms` is how long it took.
 function ask(args, env = {}) {
   rmSync(log, { force: true });
+  const start = Date.now();
   const r = spawnSync(process.execPath, [ASK, ...args], {
-    cwd: work, encoding: 'utf8',
-    env: { ...process.env, AGY: FAKE, FAKE_AGY_LOG: log, CLAUMINI_TMP: runs, HOME: home, USERPROFILE: home, ...env },
+    cwd: work, encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL',
+    env: { ...process.env, ...CLEAN, AGY: FAKE, FAKE_AGY_LOG: log, CLAUMINI_TMP: runs, HOME: home, USERPROFILE: home, ...env },
   });
-  return { code: r.status, out: r.stdout, err: r.stderr, json: () => JSON.parse(r.stdout) };
+  if (r.error) throw r.error;
+  return { code: r.status, out: r.stdout, err: r.stderr, ms: Date.now() - start, json: () => JSON.parse(r.stdout) };
 }
 const lastCall = () => JSON.parse(readFileSync(log, 'utf8'));
 function file(rel, content = 'RIFF') {
@@ -236,17 +242,18 @@ test('comes back as soon as agy exits, even when a process it started keeps the 
   }
 });
 
-test('a signal that comes after agy has exited still stops what agy started', { skip: process.platform === 'win32' && 'Windows has no signals to send' }, async () => {
+test('a signal that comes after agy has answered and exited stops what agy started, and the answer still comes out', { skip: process.platform === 'win32' && 'Windows has no signals to send' }, async () => {
   const pidFile = path.join(work, 'late-helper.pid');
   rmSync(pidFile, { force: true });
   const run = startAsk(['--prompt', 'x', file('a.wav')], { CLAUMINI_TMP: runs, FAKE_AGY_MODE: 'helper-keeps-output', FAKE_AGY_PIDFILE: pidFile });
   await until(() => existsSync(pidFile), 'agy has started its helper');
   const helper = Number(readFileSync(pidFile, 'utf8'));
   try {
-    await sleep(300); // agy exits right after starting it; the run still reads what the helper holds open
+    await sleep(300); // agy answers and exits right after starting it; the run still reads what the helper holds open
     run.child.kill('SIGTERM');
     const r = await run.done;
-    assert.equal(r.code, 143, r.err);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(JSON.parse(r.out).answer, 'fine');
     await until(() => !alive(helper), 'the process agy started was stopped too', 2000);
     assert.deepEqual(readdirSync(runs), []);
   } finally {
@@ -281,7 +288,7 @@ test('copies a generated image even when its path has spaces', () => {
     const target = path.join(work, 'out', `cover-${style}.png`);
     const r = ask(['--image', target, '--prompt', 'a cat reading'], { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: cliFolder, FAKE_IMAGE_REPLY: style });
     assert.equal(r.code, 0, `${style}: ${r.err}`);
-    assert.deepEqual(r.json(), { image: target, source: path.join(cliFolder, 'generated image.png') });
+    assert.deepEqual(r.json(), { ok: true, image: target, source: path.join(cliFolder, 'generated image.png') });
     assert.equal(readFileSync(target, 'utf8'), 'IMAGEDATA');
   }
   const call = lastCall();
@@ -340,8 +347,8 @@ test('finds an image saved in the working folder', () => {
   const r = ask(['--image', target, '--prompt', 'x'], { FAKE_AGY_MODE: 'image-in-cwd' });
   assert.equal(r.code, 0, r.err);
   assert.ok(existsSync(target));
-  // agy's own copy went away with the run folder, so it is not named as a source.
-  assert.deepEqual(r.json(), { image: target });
+  // agy's own copy went away with the run folder, so it is not named as a source. "tools" lists the tool Gemini used.
+  assert.deepEqual(r.json(), { ok: true, image: target, tools: [{ tool: 'generate_image', input: 'an orange cat picture' }] });
 });
 
 test('never names a picture in the run folder as a source, even when agy names that folder by its real path', { skip: process.platform === 'win32' && 'symbolic links need extra rights on Windows' }, () => {
@@ -351,7 +358,8 @@ test('never names a picture in the run folder as a source, even when agy names t
   const target = path.join(work, 'linked.png');
   const r = ask(['--image', target, '--prompt', 'x'], { FAKE_AGY_MODE: 'image-in-cwd', FAKE_IMAGE_REPLY: 'path', CLAUMINI_TMP: linked });
   assert.equal(r.code, 0, r.err);
-  assert.deepEqual(r.json(), { image: target });
+  assert.equal(r.json().image, target);
+  assert.equal(r.json().source, undefined);
 });
 
 test('--keep-names keeps the order and the pairing, even for names that look like numbers', () => {
@@ -375,7 +383,11 @@ test('treats any status other than SUCCESS as a failure, even with exit code 0',
   const r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'status-canceled' });
   assert.equal(r.code, 1, r.err);
   assert.match(r.err, /CANCELED/);
-  assert.equal(r.out, '');
+  // What Gemini had written is passed on, but never as an answer.
+  const out = r.json();
+  assert.equal(out.answer, undefined);
+  assert.deepEqual([out.ok, out.exit, out.partial], [false, 1, 'fine']);
+  assert.match(out.error, /CANCELED/);
 });
 
 test('reads a quota failure from the AGY_ERROR line and says when it resets', () => {
@@ -395,11 +407,17 @@ test('stops with exit 6 when Google suspended the account', () => {
   assert.match(r.err, /do not retry/);
 });
 
-test("reports agy's own time limit as a timeout, whatever exit code agy used", () => {
-  for (const mode of ['print-timeout', 'print-timeout-exit0']) {
-    const r = ask(['--timeout', '0.01', '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: mode });
-    assert.equal(r.code, 5, `${mode}: ${r.err}`);
-    assert.match(r.err, /Partial answer: The first half/);
+test("reports agy's own time limit as a timeout, whatever exit code agy used, with what Gemini had written", () => {
+  for (const format of ['stream-json', 'json']) {
+    for (const mode of ['print-timeout', 'print-timeout-exit0']) {
+      const r = ask(['--timeout', '0.01', '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: mode, CLAUMINI_AGY_OUTPUT: format });
+      assert.equal(r.code, 5, `${mode}: ${r.err}`);
+      assert.match(r.err, /stopped at its limit[\s\S]*Gemini had begun to answer, unfinished and unchecked: "The first half of the"/);
+      const out = r.json();
+      assert.deepEqual([out.ok, out.exit, out.partial, out.answer], [false, 5, 'The first half of the', undefined]);
+      assert.match(out.error, /^agy stopped at its limit/);
+      assert.deepEqual(out.files, { 'file1.wav': path.join(work, 'a.wav') });
+    }
   }
 });
 
@@ -542,13 +560,14 @@ test('finds an image that agy kept in a conversation folder, but never one from 
 
 // Starts ask_gemini.mjs without waiting for it; `done` resolves with its exit code and what it printed.
 function startAsk(args, env) {
-  const child = spawn(process.execPath, [ASK, ...args], { env: { ...process.env, AGY: FAKE, HOME: home, USERPROFILE: home, ...env } });
+  const child = spawn(process.execPath, [ASK, ...args], { env: { ...process.env, ...CLEAN, AGY: FAKE, HOME: home, USERPROFILE: home, ...env } });
   let out = '', err = '';
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { err += d; });
-  return { child, done: new Promise((resolve) => { child.on('close', (code, signal) => resolve({ code, signal, out, err })); }) };
+  // err(): what it has said on stderr so far.
+  return { child, err: () => err, done: new Promise((resolve) => { child.on('close', (code, signal) => resolve({ code, signal, out, err })); }) };
 }
 const readTimes = (times) => readFileSync(times, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).sort((x, y) => x.start - y.start);
 const readIf = (f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } };
@@ -769,4 +788,457 @@ test('uses a private temporary folder of its own by default', { skip: process.pl
   r = ask(['--prompt', 'x', file('a.wav')], env);
   assert.equal(r.code, 1, r.err);
   assert.match(r.err, /not a private folder of yours.*CLAUMINI_TMP/s);
+});
+
+// --- agy's stream-json: tools, progress and unfinished answers -----------------------------------------------------------
+const progressEvents = (err) => err.split('\n').filter((l) => l.startsWith('{')).map((l) => JSON.parse(l)).filter((v) => typeof v.progress === 'string');
+
+test('asks agy for stream-json, and for its one JSON answer only when CLAUMINI_AGY_OUTPUT=json', () => {
+  let r = ask(['--prompt', 'x', file('a.wav')]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(lastCall().args[lastCall().args.indexOf('--output-format') + 1], 'stream-json');
+  assert.equal(r.json().ok, true);
+  r = ask(['--prompt', 'x', file('a.wav')], { CLAUMINI_AGY_OUTPUT: 'json' });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(lastCall().args[lastCall().args.indexOf('--output-format') + 1], 'json');
+  assert.deepEqual([r.json().ok, r.json().answer], [true, 'fine']);
+  assert.equal(r.json().tools, undefined, 'json mode has no tools to list');
+});
+
+test('lists the tools Gemini used, however agy names the run folder, and passes over what it does not know', () => {
+  let r = ask(['--prompt', 'x', file('a.wav'), file('b.txt', 'text')]);
+  assert.equal(r.code, 0, r.err);
+  // Both reads came in one step: each is listed.
+  assert.deepEqual(r.json().tools, [{ tool: 'read_file', input: 'file1.wav' }, { tool: 'read_file', input: 'file2.txt' }]);
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-extra' });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().answer, 'fine');
+  assert.deepEqual(r.json().tools, [
+    { tool: 'read_file', input: 'file1.wav' },
+    { tool: 'invoke_subagent', input: 'researcher: listens to file1.wav' },
+    { tool: 'search_web', input: 'pear or bear', error: 'search is off' },
+    { tool: 'read_file', input: 'file1.wav 1' }, // the same file as a file:// URL; the plain repeat after it is left out
+  ]);
+  // agy names the folder its own way (here a path that is not this script's), in init.
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_CWD: '/somewhere/else/run-7' });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.json().tools, [{ tool: 'read_file', input: 'file1.wav' }]);
+  // An older agy's view_file with AbsolutePath.
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-legacy-tools' });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.json().tools, [{ tool: 'view_file', input: 'file1.wav' }]);
+  // A refused command shows up as a tool that failed, besides "denied".
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'denied-answered' });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.json().tools.at(-1), { tool: 'run_command', input: 'ffprobe file1.wav', error: 'the "command" permission was auto-denied' });
+  assert.deepEqual(r.json().denied, [{ tool: 'run_command', command: 'ffprobe file1.wav' }]);
+});
+
+test('takes the run folder out of paths inside objects, URIs, errors and sub-agents\' roles', () => {
+  const r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-paths', FAKE_AGY_CWD: 'C:\\Users\\me\\AppData\\Local\\Temp\\claumini\\run-1-abc' });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.json().tools, [
+    { tool: 'read_many', input: '{"Path":"file1.wav"}', error: 'cannot read file1.wav: file is too large' },
+    { tool: 'open_uri', input: 'file1.wav' },
+    { tool: 'subagent', input: 'listener: Transcribe file1.wav' },
+  ]);
+});
+
+test('a list of tools cut to 20 keeps every failure and the first use of each attached file', () => {
+  const r = ask(['--prompt', 'x', file('a.wav'), file('b.txt', 'text')], { FAKE_AGY_MODE: 'stream-many-reads' });
+  assert.equal(r.code, 0, r.err);
+  const { tools, tools_omitted: omitted } = r.json();
+  assert.equal(tools.length, 20);
+  assert.equal(omitted, 5);
+  assert.deepEqual(tools[17], { tool: 'read_file', input: 'file2.txt 3400' });
+  assert.deepEqual(tools.slice(18), [{ tool: 'read_file', input: 'file2.txt 4200', error: 'range out of bounds' }, { tool: 'read_file', input: 'file1.wav' }]);
+});
+
+test('keeps at most 20 tools, each cut to 160 characters', () => {
+  const r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-many-steps' });
+  assert.equal(r.code, 0, r.err);
+  const out = r.json();
+  assert.equal(out.tools.length, 20);
+  assert.equal(out.tools_omitted, 40);
+  assert.deepEqual(out.tools[0], { tool: 'grep_search', input: 'file1.wav' });
+  assert.equal(out.tools[1].input.length, 160);
+  assert.ok(out.tools[1].input.endsWith('…'));
+});
+
+test('warns when agy runs Gemini\'s actions without asking', () => {
+  const r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_PERMISSION_MODE: 'always-proceed' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /^warning: agy runs Gemini's actions without asking/m);
+});
+
+test('says what Gemini is doing on stderr: as JSON for programs, as lines for a person, and not unless asked', () => {
+  const env = { FAKE_AGY_MODE: 'stream-slow-writing', FAKE_AGY_DELAY_MS: '400' };
+  let r = ask(['--progress-json', '--model', 'gemini-x', '--prompt', 'x', file('a.wav')], env);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().answer, 'The recording follows the text word for word.');
+  assert.ok(r.ms < 15000, `the run ends as soon as it is done, with no timer left to wait for (took ${r.ms} ms)`);
+  const events = progressEvents(r.err);
+  const kinds = events.map((e) => e.progress);
+  assert.deepEqual([...new Set(kinds)], ['starting', 'started', 'tool', 'writing', 'answered'], kinds.join());
+  assert.equal(events.find((e) => e.progress === 'started').model, 'gemini-x');
+  assert.deepEqual(events.filter((e) => e.progress === 'tool').map((e) => e.state), ['started', 'done']);
+  const done = events.find((e) => e.state === 'done');
+  assert.deepEqual([done.tool, done.input, done.message], ['read_file', 'file1.wav', 'Gemini used read_file: file1.wav']);
+  for (const e of events) assert.ok(typeof e.message === 'string' && e.message && Number.isInteger(e.seconds), JSON.stringify(e));
+  assert.ok(events.find((e) => e.progress === 'writing').chars > 0);
+  r = ask(['--progress', '--prompt', 'x', file('a.wav')], env);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /^Gemini started$/m);
+  assert.match(r.err, /^Gemini used read_file: file1\.wav$/m);
+  assert.match(r.err, /^Gemini is writing its answer \(\d+ characters so far\)$/m);
+  r = ask(['--prompt', 'x', file('a.wav')], env);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.err, '', 'nothing on stderr when it is not a terminal and nobody asked');
+  // CLAUMINI_PROGRESS reaches runs started by other scripts; a flag wins over it.
+  r = ask(['--prompt', 'x', file('a.wav')], { ...env, CLAUMINI_PROGRESS: 'json' });
+  assert.ok(progressEvents(r.err).length > 3, r.err);
+  r = ask(['--quiet', '--prompt', 'x', file('a.wav')], { ...env, CLAUMINI_PROGRESS: 'json' });
+  assert.equal(r.err, '');
+  r = ask(['--progress', '--progress-json', '--prompt', 'x', file('a.wav')]);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /only one of --progress, --progress-json and --quiet/);
+});
+
+test('says at least once a minute that the run goes on, and how long agy may stay silent at the start', () => {
+  const r = ask(['--progress-json', '--timeout', '1', '--prompt', 'x', file('a.wav')],
+    { FAKE_AGY_MODE: 'slow', FAKE_AGY_DELAY_MS: '1500', FAKE_AGY_TIMES: path.join(work, 'beat.jsonl'), CLAUMINI_TEST_HEARTBEAT_MS: '400', CLAUMINI_START_LIMIT_MINUTES: '0.5' });
+  assert.equal(r.code, 0, r.err);
+  const events = progressEvents(r.err);
+  assert.ok(events.some((e) => e.progress === 'working' && /^Gemini is still working/.test(e.message)), r.err);
+  assert.equal(events.find((e) => e.progress === 'starting').stuck_after, 30);
+});
+
+test('prints no characters a terminal would act on', () => {
+  let r = ask(['--progress', '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-escape' });
+  assert.equal(r.code, 0, r.err);
+  const line = r.err.split('\n').find((l) => l.startsWith('Gemini used'));
+  assert.ok(line && line.includes('all checks passed'), r.err);
+  assert.doesNotMatch(line, /[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/);
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-escape' });
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.out, /[\u0000-\u0009\u000b-\u001f\u0080-\u009f\u202a-\u202e]/, 'stdout carries them as \\u escapes');
+  assert.ok(r.json().tools[0].input.includes('\u009b31m'), 'and the JSON still holds them');
+});
+
+test('passes on what Gemini had written when agy ends without an answer, but never for an image', () => {
+  let r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-crash' });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /^agy printed no JSON answer \(exit code 2\)\.\npanic: lost the connection[\s\S]*Gemini had begun to answer, unfinished and unchecked: "Two problems so far/);
+  let out = r.json();
+  assert.deepEqual([out.ok, out.exit, out.partial], [false, 1, 'Two problems so far: at 00:03 "pear" is read as "bear", and at 00:09']);
+  assert.match(out.error, /^agy printed no JSON answer/);
+  assert.deepEqual(out.tools, [{ tool: 'read_file', input: 'file1.wav' }]);
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-no-result' });
+  assert.equal(r.code, 1, r.err);
+  assert.equal(r.json().partial, 'Everything sounds right up to 00:20, then');
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-empty-result' });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /empty answer/);
+  assert.equal(r.json().partial, 'So far: file1.wav matches its text up to 00:12.');
+  // What Gemini wrote is never taken for agy's reason: an answer may well talk about quotas, signing in or suspensions.
+  const words = 'At 00:04 she says "your quota was reached (429), please sign in again with agy login; this account was disabled for violation of the Terms of Service; the request timed out".';
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-crash', FAKE_AGY_TEXT: words });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /^agy printed no JSON answer \(exit code 2\)\.\npanic: lost the connection/);
+  assert.equal(r.json().partial, words);
+  // A long text is cut on stdout, which says how long it was.
+  const long = `${'word '.repeat(3000)}end`;
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-crash', FAKE_AGY_TEXT: long });
+  assert.equal(r.code, 1, r.err);
+  assert.equal(r.json().partial.length, 8001);
+  assert.equal(r.json().partial_chars, long.length);
+  r = ask(['--image', path.join(work, 'never.png'), '--prompt', 'x'], { FAKE_AGY_MODE: 'stream-crash' });
+  assert.equal(r.code, 1, r.err);
+  assert.equal(r.out, '');
+  assert.deepEqual(readdirSync(runs), []);
+});
+
+test('takes an answer that came only after agy\'s time limit for one cut short, as agy before 1.4.11 reported it as complete', () => {
+  const late = (env) => ask(['--timeout', '0.01', '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'print-timeout-old', ...env });
+  for (const version of ['1.4.10', 'unknown']) { // one whose version cannot be told counts as older
+    const r = late({ FAKE_AGY_VERSION: version });
+    assert.equal(r.code, 5, r.err);
+    assert.deepEqual([r.json().ok, r.json().partial, r.json().answer], [false, 'Up to 00:30 the recording follows the', undefined]);
+  }
+  // In json mode, with the envelope over several lines: timed by the last of agy's output. Nothing streamed, and the
+  // response is only text: it is what Gemini had written.
+  let r = late({ FAKE_AGY_VERSION: '1.4.10', CLAUMINI_AGY_OUTPUT: 'json' });
+  assert.equal(r.code, 5, r.err);
+  assert.equal(r.json().partial, 'Up to 00:30 the recording follows the');
+  // A newer agy says when it cut an answer short: one that came late without saying so is whole (its own clock starts
+  // once it is ready, not when it was started).
+  r = late({});
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().answer, 'Up to 00:30 the recording follows the');
+});
+
+test('takes agy\'s own answer, never one that a program Gemini started printed before it', () => {
+  for (const format of ['stream-json', 'json']) {
+    const r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stray-envelope', CLAUMINI_AGY_OUTPUT: format });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(r.json().answer, 'The real answer.', format);
+  }
+});
+
+test('looks for the reason of a failure in agy\'s own words, never in an event it was cut off printing', () => {
+  const r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-cut-event' });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /agy printed no JSON answer \(exit code 2\)/);
+  assert.doesNotMatch(r.err, /suspended|quota/i);
+});
+
+test('with a schema, passes on the text Gemini wrote, never the half-written structured answer', () => {
+  const schema = file('s.schema.json', JSON.stringify({ type: 'object', properties: { files: { type: 'array' } } }));
+  let r = ask(['--schema', schema, '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-schema-timeout' });
+  assert.equal(r.code, 5, r.err);
+  assert.equal(r.json().partial, 'file1.wav: at 00:03 "pear" is read as "bear".');
+  // In json mode only agy's response is there, and it is JSON: nothing to pass on.
+  r = ask(['--schema', schema, '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-schema-timeout', CLAUMINI_AGY_OUTPUT: 'json' });
+  assert.equal(r.code, 5, r.err);
+  assert.equal(r.out, '');
+});
+
+test('passes on what Gemini had written when the run is stopped at its time limit, and stops what agy started', async () => {
+  const pidFile = path.join(work, 'partial-helper.pid');
+  rmSync(pidFile, { force: true });
+  const r = ask(['--timeout', '0.01', '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'stream-hang-after-text', FAKE_AGY_PIDFILE: pidFile });
+  assert.equal(r.code, 5, r.err);
+  assert.match(r.err, /did not finish within[\s\S]*Gemini had begun to answer/);
+  assert.deepEqual([r.json().exit, r.json().partial], [5, 'First finding: at 00:03 "pear" is read as "bear".']);
+  assert.deepEqual(readdirSync(runs), []);
+  const helper = Number(readFileSync(pidFile, 'utf8'));
+  for (let i = 0; i < 40 && alive(helper); i++) await sleep(100);
+  assert.ok(!alive(helper), 'the process agy started is stopped too');
+});
+
+test('passes on what Gemini had written when the run gets a stop signal', { skip: process.platform === 'win32' && 'Windows has no signals to send' }, async () => {
+  const pidFile = path.join(work, 'signal-partial.pid');
+  rmSync(pidFile, { force: true });
+  const run = startAsk(['--prompt', 'x', file('a.wav')], { CLAUMINI_TMP: runs, FAKE_AGY_MODE: 'stream-hang-after-text', FAKE_AGY_PIDFILE: pidFile });
+  await until(() => existsSync(pidFile), 'Gemini has written something');
+  const helper = Number(readFileSync(pidFile, 'utf8'));
+  try {
+    await sleep(200);
+    run.child.kill('SIGTERM');
+    const r = await run.done;
+    assert.equal(r.code, 143, r.err);
+    assert.equal(r.out.trim().split('\n').length, 1, 'one line on stdout');
+    const out = JSON.parse(r.out);
+    assert.deepEqual([out.ok, out.exit, out.error, out.partial], [false, 143, 'stopped by SIGTERM before Gemini had finished', 'First finding: at 00:03 "pear" is read as "bear".']);
+    assert.match(r.err, /^Stopped by SIGTERM before Gemini had finished\. What it had written is on stdout, in the line with "partial"\.$/m);
+    assert.deepEqual(out.files, { 'file1.wav': path.join(work, 'a.wav') });
+    await until(() => !alive(helper), 'what agy started was stopped too', 3000);
+    assert.deepEqual(readdirSync(runs), []);
+  } finally {
+    try { process.kill(helper, 'SIGKILL'); } catch { /* gone */ }
+  }
+});
+
+test('a stop reports what Gemini had written once all that agy printed has been read', { skip: process.platform === 'win32' && 'Windows has no signals to send' }, async () => {
+  const pidFile = path.join(work, 'more-on-stop.pid');
+  rmSync(pidFile, { force: true });
+  const run = startAsk(['--prompt', 'x', file('a.wav')], { CLAUMINI_TMP: runs, FAKE_AGY_MODE: 'stream-more-on-stop', FAKE_AGY_PIDFILE: pidFile });
+  await until(() => existsSync(pidFile), 'Gemini has written something');
+  await sleep(200);
+  run.child.kill('SIGTERM');
+  const r = await run.done;
+  assert.equal(r.code, 143, r.err);
+  assert.equal(JSON.parse(r.out).partial, 'First finding: at 00:03 "pear" is read as "bear".\n\nSecond finding: at 00:09 a word is missing.');
+  assert.deepEqual(readdirSync(runs), []);
+});
+
+test('a stop after the answer was in still gives the answer, on any system', async () => {
+  // Through standard input, as a program on Windows (which has no signals) stops a run.
+  const run = startAsk(['--stop-on-stdin-close', '--progress-json', '--prompt', 'x', file('a.wav')], { CLAUMINI_TMP: runs, FAKE_AGY_MODE: 'linger' });
+  await until(() => /"progress":"answered"/.test(run.err()), 'Gemini has answered'); // agy lingers
+  run.child.stdin.end();
+  const r = await run.done;
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual([JSON.parse(r.out).ok, JSON.parse(r.out).answer], [true, 'fine']);
+  await until(() => readdirSync(runs).length === 0, 'the run folder is gone', 5000);
+});
+
+test('a second stop ends an agy that does not stop after answering, and the answer still comes out', { skip: process.platform === 'win32' && 'Windows has no signals to send' }, async () => {
+  const run = startAsk(['--progress-json', '--prompt', 'x', file('a.wav')], { CLAUMINI_TMP: runs, FAKE_AGY_MODE: 'linger', FAKE_AGY_IGNORE_TERM: '1' });
+  await until(() => /"progress":"answered"/.test(run.err()), 'Gemini has answered');
+  let r;
+  const start = Date.now();
+  run.child.kill('SIGINT');
+  await sleep(1200);
+  run.child.kill('SIGINT');
+  r = await run.done;
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.err, /^Stopped by/m, 'nothing was stopped short');
+  assert.deepEqual([JSON.parse(r.out).ok, JSON.parse(r.out).answer], [true, 'fine']);
+  assert.ok(Date.now() - start < 4000, `took ${Date.now() - start} ms`);
+  assert.deepEqual(readdirSync(runs), []);
+});
+
+test('a stop after the answer was written ends the run, even when nobody reads it', { skip: process.platform === 'win32' && 'Windows has no signals to send' }, async () => {
+  const schema = file('any.schema.json', JSON.stringify({ type: 'object' }));
+  rmSync(log, { force: true });
+  const child = spawn(process.execPath, [ASK, '--schema', schema, '--prompt', 'x', file('a.wav')], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+    env: { ...process.env, ...CLEAN, AGY: FAKE, HOME: home, USERPROFILE: home, CLAUMINI_TMP: runs, FAKE_AGY_LOG: log, FAKE_AGY_ANSWER: JSON.stringify({ text: 'x'.repeat(100000) }) },
+  });
+  const exited = new Promise((resolve) => { child.on('exit', (code) => resolve(code)); });
+  try {
+    await until(() => existsSync(log), 'agy has started');
+    await until(() => readdirSync(runs).length === 0, 'the answer is written and the run folder removed');
+    await sleep(200);
+    const start = Date.now();
+    child.kill('SIGTERM');
+    assert.equal(await exited, 0);
+    assert.ok(Date.now() - start < 5000, `took ${Date.now() - start} ms`);
+  } finally {
+    child.kill('SIGKILL');
+  }
+});
+
+test('a result that cannot be written fails the run', { skip: !existsSync('/dev/full') && 'only where /dev/full is' }, () => {
+  const full = openSync('/dev/full', 'w');
+  const r = spawnSync(process.execPath, [ASK, '--prompt', 'x', file('a.wav')], {
+    stdio: ['ignore', full, 'pipe'], encoding: 'utf8', timeout: 120000,
+    env: { ...process.env, ...CLEAN, AGY: FAKE, CLAUMINI_TMP: runs, HOME: home, USERPROFILE: home },
+  });
+  closeSync(full);
+  assert.equal(r.status, 1, r.stderr);
+  assert.match(r.stderr, /could not write the result to standard output: ENOSPC/);
+  assert.deepEqual(readdirSync(runs), []);
+});
+
+test('with --stop-on-stdin-close, stops when the caller closes standard input, on any system', async () => {
+  const pidFile = path.join(work, 'stdin-partial.pid');
+  rmSync(pidFile, { force: true });
+  const run = startAsk(['--stop-on-stdin-close', '--prompt', 'x', file('a.wav')], { CLAUMINI_TMP: runs, FAKE_AGY_MODE: 'stream-hang-after-text', FAKE_AGY_PIDFILE: pidFile });
+  await until(() => existsSync(pidFile), 'Gemini has written something');
+  const helper = Number(readFileSync(pidFile, 'utf8'));
+  try {
+    await sleep(200);
+    run.child.stdin.end();
+    const r = await run.done;
+    assert.equal(r.code, 143, r.err);
+    const out = JSON.parse(r.out);
+    assert.deepEqual([out.exit, out.error, out.partial], [143, 'stopped by the caller closing standard input before Gemini had finished', 'First finding: at 00:03 "pear" is read as "bear".']);
+    await until(() => !alive(helper), 'what agy started was stopped too', 5000);
+    await until(() => readdirSync(runs).length === 0, 'the run folder is gone', 5000);
+  } finally {
+    try { process.kill(helper, 'SIGKILL'); } catch { /* gone */ }
+  }
+  // Without the flag, standard input means nothing: here it is closed from the start, and the run answers.
+  let r = ask(['--prompt', 'x', file('a.wav')]);
+  assert.equal(r.code, 0, r.err);
+  // With it, a standard input that is closed from the start stops the run before agy starts, and says why.
+  r = ask(['--stop-on-stdin-close', '--prompt', 'x', file('a.wav')]);
+  assert.equal(r.code, 143, r.err);
+  assert.match(r.err, /^Stopped by the caller closing standard input before Gemini had finished\. With --stop-on-stdin-close, keep standard input open/m);
+  assert.ok(!existsSync(log), 'agy never started');
+  assert.deepEqual(readdirSync(runs), []);
+});
+
+test('with --stop-on-stdin-close, a caller that is killed outright leaves no agy and no copies behind', async () => {
+  const own = path.join(work, 'runs-orphan'), pidFile = path.join(work, 'orphan-agy.pid');
+  rmSync(pidFile, { force: true });
+  // The caller starts the script with pipes for all three streams, as a program does, and is then killed outright: the
+  // script's input ends, and what it still has to say (agy takes 1.5 seconds to stop) has nowhere to go. On Windows it
+  // starts it detached, as the MCP server and the panel do: Node ends the other children of a process with it.
+  const args = [ASK, '--stop-on-stdin-close', '--progress-json', '--prompt', 'x', file('a.wav')];
+  const caller = spawn(process.execPath, ['-e', `require('node:child_process').spawn(process.execPath, ${JSON.stringify(args)}, { stdio: 'pipe', detached: process.platform === 'win32' }); setInterval(() => {}, 1000);`], {
+    stdio: 'ignore',
+    env: {
+      ...process.env, ...CLEAN, AGY: FAKE, HOME: home, USERPROFILE: home, CLAUMINI_TMP: own, CLAUMINI_TEST_HEARTBEAT_MS: '100',
+      FAKE_AGY_MODE: 'slow-to-stop', FAKE_AGY_STOP_MS: '1500', FAKE_AGY_TIMES: path.join(work, 'orphan-times.jsonl'), FAKE_AGY_PIDFILE: pidFile,
+    },
+  });
+  let agy = 0;
+  try {
+    await until(() => existsSync(pidFile), 'agy has started');
+    agy = Number(readFileSync(pidFile, 'utf8'));
+    caller.kill('SIGKILL');
+    await until(() => !alive(agy), 'agy is stopped', 10000);
+    await until(() => readdirSync(own).length === 0, 'the run folder and the lock are gone', 10000);
+  } finally {
+    caller.kill('SIGKILL');
+    if (agy) { try { process.kill(agy, 'SIGKILL'); } catch { /* gone */ } }
+  }
+});
+
+test('stops agy that says nothing on stdout after it was started, even after a warning on stderr', async () => {
+  const pidFile = path.join(work, 'no-start.pid');
+  for (const mode of ['no-start', 'stuck-stderr', 'stuck-stdout']) {
+    rmSync(pidFile, { force: true });
+    const start = Date.now();
+    const r = ask(['--timeout', '1', '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: mode, FAKE_AGY_PIDFILE: pidFile, CLAUMINI_START_LIMIT_MINUTES: '0.025' });
+    assert.equal(r.code, 3, r.err);
+    assert.match(r.err, /printed no JSON event on its output for 2 seconds after it was started[\s\S]*do not run it again[\s\S]*run `agy` in a terminal/);
+    if (mode === 'stuck-stderr') assert.match(r.err, /agy said:\nWARNING: D-Bus/);
+    if (mode === 'stuck-stdout') assert.match(r.err, /agy said:\nWaiting for MCP server "slow" to connect/);
+    assert.equal(r.out, '');
+    assert.ok(Date.now() - start < 20000, `took ${Date.now() - start} ms of a one-minute limit`);
+    assert.deepEqual(readdirSync(runs), [], 'the run folder and the lock are gone');
+    const agy = Number(readFileSync(pidFile, 'utf8'));
+    for (let i = 0; i < 40 && alive(agy); i++) await sleep(100);
+    assert.ok(!alive(agy), 'agy is stopped');
+  }
+  // Once agy has begun on stdout, a slow run is left alone.
+  const r = ask(['--timeout', '1', '--prompt', 'x', file('a.wav')],
+    { FAKE_AGY_MODE: 'slow', FAKE_AGY_DELAY_MS: '2500', FAKE_AGY_TIMES: path.join(work, 'slow-start.jsonl'), CLAUMINI_START_LIMIT_MINUTES: '0.025' });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().answer, 'fine');
+});
+
+test('agy that prints no event within the whole time limit was stuck, not slow', () => {
+  const r = ask(['--timeout', '0.05', '--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'no-start', CLAUMINI_START_LIMIT_MINUTES: '0' });
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, /^agy printed no JSON event on its output for \d+ seconds after it was started, so it was stopped/);
+  assert.deepEqual(readdirSync(runs), []);
+});
+
+test('a run that waits for another says so at least once a minute', async () => {
+  const own = path.join(work, 'beat-lock-runs');
+  const env = { CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow', FAKE_AGY_DELAY_MS: '1500', FAKE_AGY_TIMES: path.join(work, 'beat-wait.jsonl'), CLAUMINI_TEST_HEARTBEAT_MS: '200' };
+  const first = startAsk(['--prompt', 'x', file('a.wav')], env);
+  await until(() => existsSync(path.join(own, 'agy.lock')), 'the first run has the turn');
+  const second = await startAsk(['--progress-json', '--prompt', 'x', file('a.wav')], env).done;
+  assert.equal((await first.done).code, 0);
+  assert.equal(second.code, 0, second.err);
+  const waits = progressEvents(second.err).filter((e) => e.progress === 'waiting');
+  assert.ok(waits.length >= 2, second.err);
+  assert.ok(waits.slice(1).every((e) => e.waited >= 0 && /^Still waiting for another Gemini run to finish \(1 minute so far\)$/.test(e.message)), second.err);
+});
+
+test('gives agy longer to start when its MCP servers may take longer to connect', () => {
+  const config = path.join(home, '.gemini', 'config');
+  mkdirSync(path.join(config, 'plugins', 'market', 'tool'), { recursive: true });
+  const limit = () => {
+    const r = ask(['--progress-json', '--prompt', 'x', file('a.wav')]);
+    assert.equal(r.code, 0, r.err);
+    return progressEvents(r.err).find((e) => e.progress === 'starting').stuck_after;
+  };
+  try {
+    assert.equal(limit(), 480, 'agy waits up to 5 minutes for a server; 3 more');
+    writeFileSync(path.join(config, 'mcp_config.json'), JSON.stringify({ mcpServers: { slow: { command: 'x', timeoutSeconds: 600 }, off: { command: 'y', timeoutSeconds: -1, disabled: true } } }));
+    assert.equal(limit(), 780);
+    // Settings written by hand, with comments and trailing commas, count as well.
+    writeFileSync(path.join(config, 'mcp_config.json'), '{\n  // the slow one\n  "mcpServers": {\n    "slow": { "command": "x", "timeoutSeconds": 900, /* 15 minutes */ },\n'
+      + '    "web": { "serverUrl": "https://example.com/a//b" },\n  },\n}\n');
+    assert.equal(limit(), 1080);
+    // Settings that cannot be read at all: how long a server may take is not known, so the start is not timed.
+    writeFileSync(path.join(config, 'mcp_config.json'), '{ "mcpServers": { "slow": ');
+    const r = ask(['--progress-json', '--prompt', 'x', file('a.wav')]);
+    assert.equal(r.code, 0, r.err);
+    assert.equal(progressEvents(r.err).find((e) => e.progress === 'starting').stuck_after, undefined);
+    assert.match(r.err, /^warning: .*mcp_config\.json is not valid JSON, so a slow start of agy cannot be told from a stuck one/m);
+    writeFileSync(path.join(config, 'mcp_config.json'), ''); // an empty file holds nothing
+    assert.equal(limit(), 480);
+    writeFileSync(path.join(config, 'plugins', 'market', 'tool', 'mcp_config.json'), JSON.stringify({ mcpServers: { forever: { serverUrl: 'https://example.com/mcp', timeoutSeconds: -1 } } }));
+    assert.equal(limit(), undefined, 'a server that may take forever turns the check off');
+  } finally {
+    rmSync(path.join(home, '.gemini', 'config'), { recursive: true, force: true });
+  }
 });

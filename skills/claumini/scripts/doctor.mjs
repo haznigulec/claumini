@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 
 const AGY = process.env.AGY || 'agy';
 const CLAUDE = process.env.CLAUDE || 'claude';
-const RECOMMENDED_AGY = [1, 5, 28]; // sign-in status, quota and media fixes
+const RECOMMENDED_AGY = [1, 5, 29]; // sign-in status, quota, media and streaming fixes
 // What run_claude.mjs leaves out of Claude's environment, because with -p each of them makes Claude Code use something
 // else than the plan login (the two federation variables count only together).
 const PAID_ENV = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
@@ -115,7 +115,8 @@ async function checkAgy() {
   const v = version(installed.text);
   if (older(v, RECOMMENDED_AGY)) {
     add(`agy ${RECOMMENDED_AGY.join('.')} or newer`, 'note', false, `agy ${v.join('.')}`,
-      'Run `agy update`: newer versions fix sign-in races, quota retries and media handling, and have `agy login --status`.');
+      'Run `agy update`: newer versions fix sign-in races, quota retries, media handling and streamed text (older ones can garble it, '
+        + 'and before 1.4.11 report an answer cut off at the time limit as complete), and have `agy login --status`.');
   }
   // Settings of the user's own agy apply to every headless run, and decide how it signs in.
   const settings = readJson(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json')) || {};

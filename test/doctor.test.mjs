@@ -116,8 +116,8 @@ test('checks the sign-in of an older agy through /usage, and suggests an update'
   let r = doctor({ FAKE_AGY_VERSION: '1.5.10' });
   assert.equal(r.code, 0, JSON.stringify(r.report, null, 2));
   assert.equal(r.check('agy signed in').ok, true);
-  assert.equal(r.check('agy 1.5.28 or newer').ok, false);
-  assert.match(r.check('agy 1.5.28 or newer').fix, /agy update/);
+  assert.equal(r.check('agy 1.5.29 or newer').ok, false);
+  assert.match(r.check('agy 1.5.29 or newer').fix, /agy update/);
   r = doctor({ FAKE_AGY_VERSION: '1.5.10', FAKE_AGY_MODE: 'not-signed-in' });
   assert.equal(r.code, 1);
   assert.equal(r.check('agy signed in').ok, false);

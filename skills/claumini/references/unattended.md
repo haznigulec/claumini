@@ -216,7 +216,7 @@ to the book text itself, change nothing and say so.
 
 1. For each finding that two takes confirmed: make a worktree, write the task, run `run_claude.mjs`.
 2. On exit 0 with `"status": "fixed"`: render again inside the same containment as the run, because rendering runs the code Claude just changed. For example, allow the render command in the run and have the task end with it, or render in the same container. Then, from the outer loop, check that the new file's real path (`realpath`) is a regular file inside the worktree (a link could point at a private file, and the helper would send it), and ask Gemini about it, with a control file in the batch (SKILL.md, "Making the answers trustworthy"). If the problem is gone, the diff goes to the user. Nothing from the worktree runs outside the containment, even after a person has reviewed the diff, since ignored files are not in it: the reviewed change is applied in the user's own checkout ([One worktree per task](#one-worktree-per-task)) and run there.
-3. On exit 4, stop starting runs until the reset time. On exit 3, stop and ask the user to sign in. On exit 1 or 5, keep the worktree for a person. If `ask_gemini.mjs` exits 6, stop the whole loop and tell the user.
+3. On exit 4, stop starting runs until the reset time. On exit 3, stop and show the user the message: it says whether to install agy, run `agy login`, or run `agy` in a terminal to see what it waits for. On exit 1 or 5, keep the worktree for a person. If `ask_gemini.mjs` exits 6, stop the whole loop and tell the user.
 4. At most three rounds per finding, then hand it to the user with the evidence.
 
 Run one task at a time unless the user asks for more: parallel runs share the same plan limits.

@@ -143,7 +143,8 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]
 }
 
 function ask(files, prompt, opts) {
-  const args = [ASK, '--schema', SCHEMA, '--prompt', prompt];
+  // --quiet: a reason for a failure is not buried under progress lines, even with CLAUMINI_PROGRESS set.
+  const args = [ASK, '--quiet', '--schema', SCHEMA, '--prompt', prompt];
   if (opts.model) args.push('--model', opts.model);
   if (opts.timeout) args.push('--timeout', opts.timeout);
   return new Promise((resolve) => {
@@ -179,7 +180,9 @@ async function checkTake(recording, opts) {
       if (Math.random() < 0.5) pairs.reverse();
     }
     const r = await ask(pairs.flatMap((p) => [p.audio, p.text]), request(pairs), opts);
-    if (r.code !== 0) throw new Stop(r.code, r.err.trim() || `ask_gemini.mjs exited with code ${r.code}`);
+    // A run that failed after Gemini had begun leaves that text on ask_gemini.mjs's stdout, which this script does not
+    // pass on: its message keeps the quote of the text's start but not the pointer to that line.
+    if (r.code !== 0) throw new Stop(r.code, r.err.replace(/ \(the text is on stdout, in the line with "partial"\)\./g, '.').trim() || `ask_gemini.mjs exited with code ${r.code}`);
     const { answer, files } = JSON.parse(r.out);
     // Gemini names recordings by their attached names (file1.mp3, file3.wav); map them back to target and control.
     const key = (name) => fold(name).replace(/^@/, '').replace(/\.[a-z0-9]+$/, '').trim();

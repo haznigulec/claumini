@@ -12,6 +12,7 @@
   .card { background: #fff; border: 1px solid #e3ddd3; border-radius: 10px; padding: 16px; margin-top: 16px; }
   .moment { border-top: 1px solid #eee; padding: 8px 0; } .problem { color: #9a2f22; }
   pre { white-space: pre-wrap; font: inherit; } .muted { color: #6b645b; }
+  .tools { margin: 8px 0 0; padding-left: 20px; } .tools li { overflow-wrap: anywhere; } #clock { font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -40,21 +41,90 @@ const api = (url, body) => fetch(url, { method: 'POST', headers: { 'content-type
   .then(async (r) => { const j = await r.json(); if (!r.ok) throw new Error(j.error); return j; });
 // Just enough Markdown for Claude's list: headings and bold.
 const md = (t) => esc(t).replace(/^#+ (.*)$/gm, '<b>$1</b>').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+// The review comes as one JSON object per line: what Gemini is doing while it works, then the result.
+async function stream(url, body, onLine, signal) {
+  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-panel': key() }, body: JSON.stringify(body), signal });
+  if (!r.ok) { let j = {}; try { j = await r.json(); } catch { /* not JSON */ } throw new Error(j.error || `HTTP ${r.status}`); }
+  const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+  let rest = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    rest += value;
+    for (let nl = rest.indexOf('\n'); nl >= 0; nl = rest.indexOf('\n')) {
+      const line = rest.slice(0, nl);
+      rest = rest.slice(nl + 1);
+      if (line.trim()) onLine(JSON.parse(line));
+    }
+  }
+  if (rest.trim()) onLine(JSON.parse(rest));
+}
+const SAYS = {
+  queued: 'Waiting for the review before this one to finish…', waiting: 'Waiting for another Gemini run on this computer to finish…',
+  starting: 'Starting Gemini…', started: 'Gemini is watching…', answered: 'Gemini answered. Finishing…',
+};
+// A tool Gemini used, as a list item built from text alone: what it was given may come from the video.
+function toolNode(t) {
+  const li = document.createElement('li');
+  li.textContent = String(t.tool ?? '');
+  for (const [text, cls] of [[t.input, 'muted'], [t.error, 'problem']]) {
+    if (!text) continue;
+    const span = document.createElement('span');
+    span.className = cls;
+    span.textContent = ` ${text}`;
+    li.append(span);
+  }
+  return li;
+}
 let report = null;
 $('#watch').onclick = async (e) => {
-  e.target.disabled = true; $('#report').innerHTML = '<p class="muted">Gemini is watching…</p>'; $('#tasks').innerHTML = '';
+  e.target.disabled = true; $('#tasks').innerHTML = '';
+  $('#report').innerHTML = '<div class="card"><p><span id="status">Sending the video…</span> <span class="muted" id="clock">0:00</span></p>'
+    + '<ul class="tools" id="tools"></ul><button id="stop">Stop</button></div>';
+  const began = Date.now();
+  const clock = setInterval(() => {
+    const s = Math.round((Date.now() - began) / 1000);
+    $('#clock').textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }, 1000);
+  const stopper = new AbortController();
+  $('#stop').onclick = () => stopper.abort();
+  let result = null, started = false;
   try {
-    report = await api('/api/review', { path: $('#path').value.trim() });
+    await stream('/api/review', { path: $('#path').value.trim() }, (v) => {
+      if (!v.progress) { result = v; return; }
+      if (v.progress === 'tool' && v.state === 'done') $('#tools').append(toolNode(v));
+      if (v.progress === 'started') started = true;
+      // Once Gemini has answered, a stop would throw the answer away: let it come.
+      if (v.progress === 'answered') $('#stop').disabled = true;
+      // agy may say nothing more until the end (CLAUMINI_AGY_OUTPUT=json): "Starting" would then stay up all along.
+      const says = v.progress === 'writing' ? `Gemini is writing its report (${Number(v.chars) || 0} characters so far)…`
+        : v.progress === 'tool' ? (v.state === 'started' ? `Gemini is using ${v.tool}…` : SAYS.started)
+          : v.progress === 'working' && !started ? 'Waiting for Gemini…' : SAYS[v.progress];
+      if (says) $('#status').textContent = says;
+    }, stopper.signal);
+  } catch (err) {
+    result = { error: err.name === 'AbortError' ? 'Stopped.' : err instanceof TypeError ? `The panel stopped answering (${err.message}).` : err.message };
+  }
+  clearInterval(clock);
+  if (result && result.report) {
+    report = result.report;
+    const tools = result.tools && result.tools.length
+      ? `<details><summary class="muted">Tools Gemini used (${result.tools.length})</summary><ul class="tools" id="used"></ul></details>` : '';
     $('#report').innerHTML = `<div class="card"><h2>What Gemini saw</h2><p>${esc(report.summary)}</p>${report.moments.map((m) =>
       `<div class="moment"><b>${esc(m.time)}</b> ${esc(m.what)}${m.problem ? `<div class="problem">${esc(m.problem)}</div>` : ''}</div>`).join('')}
-      <button id="plan">Ask Claude for a task list</button></div>`;
+      ${tools}<button id="plan">Ask Claude for a task list</button></div>`;
+    if (tools) $('#used').append(...result.tools.map(toolNode));
     $('#plan').onclick = async (e2) => {
       e2.target.disabled = true; $('#tasks').innerHTML = '<p class="muted">Claude is planning…</p>';
       try { const t = await api('/api/tasks', { report }); $('#tasks').innerHTML = `<div class="card"><h2>Tasks from Claude</h2><pre>${md(t.tasks)}</pre></div>`; }
       catch (err) { $('#tasks').innerHTML = `<p class="problem">${esc(err.message)}</p>`; }
       e2.target.disabled = false;
     };
-  } catch (err) { $('#report').innerHTML = `<p class="problem">${esc(err.message)}</p>`; }
+  } else {
+    const partial = result && result.partial
+      ? `<div class="card"><h2>What Gemini had written before it stopped</h2><p class="muted">Unfinished and not checked.</p><pre>${esc(result.partial)}</pre></div>` : '';
+    $('#report').innerHTML = `<pre class="problem">${esc(result ? result.error : 'The panel sent no result.')}</pre>${partial}`;
+  }
   e.target.disabled = false;
 };
 </script>
