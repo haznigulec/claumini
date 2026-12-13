@@ -1,7 +1,7 @@
 // Video review panel: Gemini watches a video and reports what happens; Claude turns the report into a task list.
 //   node server.mjs  ->  open the link it prints: http://127.0.0.1:4800/#t=<a key made at each start>
 // Needs `agy` and `claude` signed in. CLAUMINI_MODEL names the Gemini model (doctor.mjs shows the one in use).
-// AGY and CLAUDE override their paths; PORT changes the port (0 picks a free one).
+// AGY and CLAUDE override their paths; PORT changes the port (default 4800; 0 picks a free one).
 // The key in the link is what lets the page use the panel: other programs and other users of this computer can reach
 // 127.0.0.1 too, and without the key they get nothing. The page keeps it out of everything the server sends.
 import { spawn, spawnSync } from 'node:child_process';
@@ -16,7 +16,11 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ASK = path.join(HERE, '../../skills/claumini/scripts/ask_gemini.mjs');
 const SCHEMA = path.join(HERE, 'review.schema.json');
 const CLAUDE = process.env.CLAUDE || 'claude';
-const PORT = process.env.PORT == null ? 4800 : Number(process.env.PORT);
+const PORT = (process.env.PORT ?? '').trim() === '' ? 4800 : Number(process.env.PORT);
+if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) {
+  process.stderr.write(`PORT must be a port number from 0 to 65535 (0 picks a free one), not ${JSON.stringify(process.env.PORT)}.\n`);
+  process.exit(2);
+}
 const KEY = Buffer.from(randomBytes(18).toString('base64url'));
 // Claude's text-only call runs from a new empty folder that only you can open, made at each start and removed at the
 // end, so no project CLAUDE.md, settings or .mcp.json come along, and nobody else can put one there.
@@ -45,7 +49,9 @@ const isPaid = (name) => PAID_ENV.includes(name.toUpperCase()) || /^CLAUDE_CODE_
 // so that signal waits until a second and a half after its input was ended. A third signal exits at once.
 const children = new Map();
 let stopping = null, signals = 0, open = 0; // open: requests that the page still waits on
-const endTree = (child) => spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+// taskkill by its full path, never one in the folder the panel was started from, where Windows would look first.
+const TASKKILL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+const endTree = (child) => spawnSync(TASKKILL, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
 // Only while it has not exited: on Windows its process id may already belong to another program.
 const endNow = (child) => {
   if (child.exitCode !== null || child.signalCode !== null) return;
@@ -266,4 +272,15 @@ const server = http.createServer(async (req, res) => {
     return send(500, { error: String((e && e.message) || e) });
   }
 });
-server.listen(PORT, '127.0.0.1', () => console.log(`Video review panel: http://127.0.0.1:${server.address().port}/#t=${KEY}`));
+// A port that is taken (by another panel, say) ends the start with a plain message instead of a stack trace.
+const cannotListen = (e) => {
+  const why = e.code === 'EADDRINUSE' ? `port ${PORT} is already in use`
+    : e.code === 'EACCES' ? `this user may not use port ${PORT}` : String((e && e.message) || e);
+  process.stderr.write(`The panel could not start: ${why}. Set PORT to another port (PORT=0 picks a free one).\n`);
+  process.exit(1);
+};
+server.once('error', cannotListen);
+server.listen(PORT, '127.0.0.1', () => {
+  server.off('error', cannotListen);
+  console.log(`Video review panel: http://127.0.0.1:${server.address().port}/#t=${KEY}`);
+});

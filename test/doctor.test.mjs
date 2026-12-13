@@ -186,6 +186,18 @@ test('ends the checks it started when it is stopped: by its input closing (--sto
   }
 });
 
+test('looks for ffmpeg where FFMPEG says, as audio_checks.mjs does', () => {
+  const fake = path.join(work, 'fake-ffmpeg.mjs');
+  writeFileSync(fake, "console.log('ffmpeg version 9.9-fake Copyright (c) the FFmpeg developers');\n");
+  const found = doctor({ FFMPEG: fake });
+  assert.equal(found.check('ffmpeg (optional)').ok, true, JSON.stringify(found.report, null, 2));
+  assert.match(found.check('ffmpeg (optional)').detail, /^ffmpeg version 9\.9-fake/);
+  const missing = doctor({ FFMPEG: path.join(work, 'no-such-ffmpeg') });
+  assert.equal(missing.code, 0, 'ffmpeg is optional');
+  assert.equal(missing.check('ffmpeg (optional)').ok, false);
+  assert.match(missing.check('ffmpeg (optional)').fix, /set FFMPEG to its path/);
+});
+
 test('on Windows, starts the tools only from PATH, never from the folder it runs in', { skip: process.platform !== 'win32' && 'only Windows looks in the current folder first' }, () => {
   const { folder, mark, env } = planted(work);
   const home = path.join(work, 'planted-home');

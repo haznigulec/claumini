@@ -64,6 +64,17 @@ test('trusts the result when the planted mistake is caught (any position, any wo
   }
 });
 
+test('passes on the warnings of ask_gemini.mjs once, and prints its notes with --help', () => {
+  const r = check(['--text', files.text, '--model', 'other-model', '--confirm', files.take2, files.take1]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal((r.err.match(/warning: other-model does not look like a Gemini model/g) || []).length, 1, r.err);
+  const help = check(['--help']);
+  assert.equal(help.code, 0, help.err);
+  assert.match(help.out, /^Narration check: /);
+  assert.match(help.out, /^-h, --help/m);
+  assert.equal(help.err, '');
+});
+
 test('exits 7 when Gemini misses the planted mistake', () => {
   const r = check(['--text', files.text, '--control', files.control, '--control-text', files.controlText, files.take1], 'narration-deaf');
   assert.equal(r.code, 7, r.err);

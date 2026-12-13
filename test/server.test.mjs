@@ -330,6 +330,34 @@ test('shows what went wrong inside the Claude run', async () => {
   assert.match(r.json.error, /Not logged in/);
 });
 
+test('says plainly when its port is taken or is not a port, instead of crashing', async () => {
+  const taken = net.createServer();
+  await new Promise((resolve) => { taken.listen(0, '127.0.0.1', resolve); });
+  const run = (port) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [SERVER], { env: { ...process.env, PORT: port, CLAUMINI_TMP: path.join(work, 'runs'), HOME: home, USERPROFILE: home } });
+    servers.push(child);
+    const timer = setTimeout(() => child.kill(), 30000);
+    let out = '', err = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('exit', (code) => { clearTimeout(timer); resolve({ code, out, err }); });
+  });
+  try {
+    const { port } = taken.address();
+    const busy = await run(String(port));
+    assert.equal(busy.code, 1, busy.err);
+    assert.equal(busy.err, `The panel could not start: port ${port} is already in use. Set PORT to another port (PORT=0 picks a free one).\n`);
+    assert.equal(busy.out, '', 'no link to a panel that is not there');
+    const bad = await run('48o1');
+    assert.equal(bad.code, 2, bad.err);
+    assert.match(bad.err, /^PORT must be a port number from 0 to 65535 \(0 picks a free one\), not "48o1"\.\n$/);
+  } finally {
+    taken.close();
+  }
+});
+
 test('stays up when claude cannot be started', async () => {
   const { port, api } = await startServer({ CLAUDE: path.join(work, 'no-such-claude') });
   const r = await api({ url: '/api/tasks', body: { report: REVIEW } });

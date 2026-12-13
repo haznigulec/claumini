@@ -17,11 +17,11 @@
 // drive. A folder or root that was named but cannot be used (it does not exist, or the client has not said its roots)
 // is never replaced by another: calls say what is wrong. Inside those folders no hidden file or folder (a name that
 // starts with a dot, such as .git or .env) is sent, read as a schema or written; of two folders one inside the other,
-// the nearer one counts. A path is judged by its name first, so
-// nothing outside the folders is touched, then by where it leads: a link counts by where it points, and one that points
-// outside is not followed. A relative path is taken from the first of those folders. ask_gemini.mjs gets real paths and
-// --no-links, so a file or folder that has become a link since it was checked is refused, not followed (on Windows, see
-// readImage: there a folder swapped for a link and back again in between two checks can still slip through).
+// the nearer one counts. A path is judged by its name first, so nothing outside the folders is touched, then by where
+// it leads: a link counts by where it points, and one that points outside is not followed. A relative path is taken
+// from the first of those folders. ask_gemini.mjs gets real paths and --no-links, so a file or folder that has become a
+// link since it was checked is refused, not followed (on Windows, a folder swapped for a link and back again in between
+// two checks can still slip through).
 // Progress: when a call asks for it (a progressToken), what ask_gemini.mjs reports becomes progress notifications, at
 // least one a minute. Cancelling a call (notifications/cancelled) stops its run, agy too, and removes its copies; no
 // answer or progress comes for it then. When the client goes away (standard input closes, or a stop signal comes),
@@ -844,9 +844,15 @@ function toolCall(id, params) {
 }
 
 // --- Starting and stopping -------------------------------------------------------------------------------------------
-// A --folder that cannot be used is said at the start too, so that the client's log for this server shows it.
+// A --folder that cannot be used is said at the start too, so that the client's log for this server shows it. One that
+// is empty or holds a variable the client did not fill in is no mistake (a client may fill one in only where it has a
+// project), so it only counts as not given; that is said too, since calls then use other folders.
 for (const f of options.folder || []) {
-  if (unfilled(f)) continue;
+  if (unfilled(f)) {
+    process.stderr.write(`claumini: --folder ${JSON.stringify(f)} is ${f ? 'a variable the client did not fill in' : 'empty'}, so it counts as `
+      + 'not given: calls use the client\'s roots, or the folder the server was started in\n');
+    continue;
+  }
   let ok = false;
   try { ok = statSync(f).isDirectory(); } catch { /* not there */ }
   if (!ok) process.stderr.write(`claumini: --folder ${f} does not exist or is not a folder; calls will say so until it is fixed\n`);

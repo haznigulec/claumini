@@ -12,8 +12,9 @@
 // agy settings and global rules that change how headless runs behave or what they cost, a Claude sign-in about to
 // expire, an Anthropic API key that Claude Code would use instead of the plan.
 // Exit codes: 0 every required piece is ready, 1 something required is missing, 2 bad arguments.
-// It only looks: it installs nothing, signs nothing in and starts no model turn. AGY and CLAUDE override where the two
-// tools are found, as in ask_gemini.mjs and run_claude.mjs. A stop signal ends the checks still running too.
+// It only looks: it installs nothing, signs nothing in and starts no model turn. AGY, CLAUDE and FFMPEG override where
+// the three tools are found, as in ask_gemini.mjs, run_claude.mjs and audio_checks.mjs. A stop signal ends the checks
+// still running too.
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import os from 'node:os';
@@ -22,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 const AGY = process.env.AGY || 'agy';
 const CLAUDE = process.env.CLAUDE || 'claude';
+const FFMPEG = process.env.FFMPEG || 'ffmpeg';
 const RECOMMENDED_AGY = [1, 5, 29]; // sign-in status, quota, media and streaming fixes
 // What run_claude.mjs leaves out of Claude's environment, because with -p each of them makes Claude Code use something
 // else than the plan login (the two federation variables count only together).
@@ -305,9 +307,9 @@ async function main() {
     'Install a current Node.js LTS from https://nodejs.org and open a new terminal.');
   await checkAgy();
   await checkClaude();
-  const ffmpeg = await tool('ffmpeg', ['-version']);
+  const ffmpeg = await tool(FFMPEG, ['-version']);
   add('ffmpeg (optional)', 'optional', ffmpeg.ok, ffmpeg.ok ? ffmpeg.firstLine : 'not found',
-    'Optional: install ffmpeg to cut long recordings into parts and to run quick audio checks (see references/media-qa.md).');
+    'Optional: install ffmpeg (or set FFMPEG to its path) to cut long recordings into parts and to run quick audio checks (see references/media-qa.md).');
 
   const ready = checks.every((c) => c.ok || !c.required);
   if (asJson) {

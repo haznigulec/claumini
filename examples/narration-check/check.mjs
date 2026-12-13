@@ -18,17 +18,24 @@
 //                  nothing.) Both takes are checked; a finding of the first take is "confirmed" when the second take
 //                  has it too. Fix the cause of confirmed findings; a finding in one take only is usually a one-off
 //                  glitch, fixed by rendering that take again.
-// --model, --timeout are passed on to ask_gemini.mjs.
+// --model          a Gemini model from `agy models`, and --timeout, a time limit in minutes for each Gemini call: both
+//                  are passed on to ask_gemini.mjs (CLAUMINI_MODEL works too). Its warnings, such as a model that does
+//                  not look like a Gemini one, come on stderr.
+// -h, --help       print this help
 //
 // Prints one JSON object:
 //   {"status": "ok" | "problems" | "could_not_check", "findings": [...], "unsure": [...],
 //    "control": {"caught": true, "false_alarms": 0, "takes": [...]}, "second_take_only": [...]}
 // "status" is "problems" whenever there are findings, whatever verdict Gemini gave. "false_alarms" counts what Gemini
 // reported in the control recording besides the planted mistake: that recording says exactly its text, so each one is
-// a mistake of Gemini's, and a few of them mean the findings deserve a careful listen.
-// Exit codes: 0 the check ran (read "status"), 7 Gemini missed the planted mistake, others as in ask_gemini.mjs
-// (6 there means Google suspended the account: stop everything). Stopped with Ctrl+C or a signal, it stops Gemini's run
-// too, removes its temporary files and exits with 130 (SIGINT), 143 (SIGTERM) or 129 (SIGHUP).
+// a mistake of Gemini's, and a few of them mean the findings deserve a careful listen. With --confirm, "confirmed" is
+// true for a finding the second take has too, and "second_take_only" holds what only the second take has; neither
+// changes "status".
+// Exit codes: 0 the check ran (read "status"), 7 Gemini missed the planted mistake (the JSON object still comes),
+// 2 bad arguments; any other code is ask_gemini.mjs's (1 also when Gemini's answer left out the recording; 6 means
+// Google suspended the account: stop everything), and then nothing is printed on stdout. Stopped with Ctrl+C or a
+// signal, it stops Gemini's run too, removes its temporary files and exits with 130 (SIGINT), 143 (SIGTERM) or 129
+// (SIGHUP).
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -40,6 +47,18 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ASK = path.join(HERE, '../../skills/claumini/scripts/ask_gemini.mjs');
 const SCHEMA = path.join(HERE, '../../skills/claumini/schemas/narration-check.schema.json');
 const CONTROL_MISSED = 7;
+// taskkill by its full path, never one in the folder the check was started from, where Windows would look first.
+const TASKKILL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+
+// --help prints the comment at the top of this file, so the help and the file's own notes never disagree.
+function helpText() {
+  const lines = [];
+  for (const line of readFileSync(fileURLToPath(import.meta.url), 'utf8').split(/\r?\n/).slice(1)) {
+    if (!line.startsWith('//')) break;
+    lines.push(line.replace(/^\/\/ ?/, ''));
+  }
+  return lines.join('\n');
+}
 
 class Stop extends Error {
   constructor(code, message) { super(message); this.code = code; }
@@ -122,6 +141,8 @@ Listen to every recording from start to end and compare it word by word with its
 
 // What is running now, so that a stop signal also stops Gemini's run and leaves no temporary files behind.
 const running = { child: null, tmp: null };
+// The warnings already passed on, so that a second take does not repeat them.
+const said = new Set();
 for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
   process.on(signal, () => {
     const { child } = running;
@@ -132,7 +153,7 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]
     if (!child || child.exitCode !== null || child.signalCode !== null) return finish();
     if (process.platform === 'win32') {
       // No signals on Windows: end the whole tree (ask_gemini.mjs and agy).
-      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      spawnSync(TASKKILL, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
       return finish();
     }
     // ask_gemini.mjs stops agy and removes its own copies when it gets the signal; wait for that, but not forever.
@@ -183,6 +204,11 @@ async function checkTake(recording, opts) {
     // A run that failed after Gemini had begun leaves that text on ask_gemini.mjs's stdout, which this script does not
     // pass on: its message keeps the quote of the text's start but not the pointer to that line.
     if (r.code !== 0) throw new Stop(r.code, r.err.replace(/ \(the text is on stdout, in the line with "partial"\)\./g, '.').trim() || `ask_gemini.mjs exited with code ${r.code}`);
+    // With --quiet, what ask_gemini.mjs still says after a success is its warnings (a model that does not look like a
+    // Gemini one, a file agy handles badly): pass them on, each once.
+    for (const line of r.err.split(/\r?\n/)) {
+      if (line.trim() && !said.has(line)) { said.add(line); process.stderr.write(`${line}\n`); }
+    }
     const { answer, files } = JSON.parse(r.out);
     // Gemini names recordings by their attached names (file1.mp3, file3.wav); map them back to target and control.
     const key = (name) => fold(name).replace(/^@/, '').replace(/\.[a-z0-9]+$/, '').trim();
@@ -238,10 +264,11 @@ async function main() {
       args: process.argv.slice(2), allowPositionals: true, strict: true,
       options: {
         text: { type: 'string' }, control: { type: 'string' }, 'control-text': { type: 'string' },
-        confirm: { type: 'string' }, model: { type: 'string' }, timeout: { type: 'string' },
+        confirm: { type: 'string' }, model: { type: 'string' }, timeout: { type: 'string' }, help: { type: 'boolean', short: 'h' },
       },
     }));
   } catch (e) { throw new Stop(2, e.message); }
+  if (opts.help) { process.stdout.write(`${helpText()}\n`); return 0; }
   if (positionals.length !== 1 || !opts.text) throw new Stop(2, 'usage: node check.mjs --text <text file> [--control <recording> --control-text <its text>] [--confirm <second take>] <recording>');
   if (Boolean(opts.control) !== Boolean(opts['control-text'])) throw new Stop(2, '--control and --control-text go together');
   for (const f of [positionals[0], opts.text, opts.control, opts['control-text'], opts.confirm]) {

@@ -539,12 +539,15 @@ test('when the client cannot list its roots, calls say so, ask again, and use no
 
 test('with no folder to use, it says how to give it one rather than use the home folder', async () => {
   writeFileSync(path.join(home, 'a.wav'), 'RIFF');
-  // "${CLAUDE_PROJECT_DIR}" as a client that does not fill in that variable passes it.
-  const s = serve({ args: ['--folder', '${CLAUDE_PROJECT_DIR}'], cwd: home });
+  // "${CLAUDE_PROJECT_DIR}" as a client that does not fill in that variable passes it, or empty.
+  const s = serve({ args: ['--folder', '${CLAUDE_PROJECT_DIR}', '--folder', ''], cwd: home });
   await s.start();
   const reply = await s.call('ask_gemini', { prompt: 'x', files: [path.join(home, 'a.wav')] });
   assert.equal(reply.result.isError, true);
   assert.match(texts(reply)[0], /no folder whose files it may use[\s\S]*--folder/);
+  // The client's log for the server says why those two were left out.
+  assert.match(s.err, /--folder "\$\{CLAUDE_PROJECT_DIR\}" is a variable the client did not fill in, so it counts as not given/);
+  assert.match(s.err, /--folder "" is empty, so it counts as not given/);
   await s.close();
 });
 
