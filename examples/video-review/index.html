@@ -94,8 +94,10 @@ $('#watch').onclick = async (e) => {
       if (!v.progress) { result = v; return; }
       if (v.progress === 'tool' && v.state === 'done') $('#tools').append(toolNode(v));
       if (v.progress === 'started') started = true;
-      // Once Gemini has answered, a stop would throw the answer away: let it come.
+      // Once Gemini has answered, a stop would throw the answer away: let it come. Gemini at work after that was not
+      // agy's own answer (a program it started printed one): Stop is back.
       if (v.progress === 'answered') $('#stop').disabled = true;
+      else if (v.progress === 'tool' || v.progress === 'writing') $('#stop').disabled = false;
       // agy may say nothing more until the end (CLAUMINI_AGY_OUTPUT=json): "Starting" would then stay up all along.
       const says = v.progress === 'writing' ? `Gemini is writing its report (${Number(v.chars) || 0} characters so far)…`
         : v.progress === 'tool' ? (v.state === 'started' ? `Gemini is using ${v.tool}…` : SAYS.started)

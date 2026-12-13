@@ -23,7 +23,9 @@ if (process.env.FAKE_AGY_LOG) {
   }));
 }
 if (process.env.FAKE_AGY_CALLS) appendFileSync(process.env.FAKE_AGY_CALLS, `${JSON.stringify(args)}\n`);
-const structured = process.env.FAKE_AGY_ANSWER ? JSON.parse(process.env.FAKE_AGY_ANSWER) : { ok: true };
+// FAKE_AGY_ANSWER_CHARS makes it {"text": "xxx..."} of that length: one variable cannot hold more than 128 KiB on Linux.
+const structured = process.env.FAKE_AGY_ANSWER ? JSON.parse(process.env.FAKE_AGY_ANSWER)
+  : process.env.FAKE_AGY_ANSWER_CHARS ? { text: 'x'.repeat(Number(process.env.FAKE_AGY_ANSWER_CHARS)) } : { ok: true };
 const envelope = (extra) => JSON.stringify({
   conversation_id: 'conv-123', status: 'SUCCESS', response: 'fine', structured_output: structured, duration_seconds: 3, num_turns: 2,
   usage: { input_tokens: 30, output_tokens: 12, total_tokens: 42 }, ...extra,
@@ -418,6 +420,52 @@ switch (mode) {
     const escaped = `file:///${cwd.replace(/\\/g, '/').replace(/[a-z~]/gi, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}/file1.wav`;
     step({ step_index: nextStep++, state: 'DONE', step_type: 'tool', tool_name: 'view_file', tool_info: { name: 'view_file', parameters: { Uri: escaped } } });
     step({ step_index: nextStep++, state: 'DONE', step_type: 'subagent', subagent_info: { subagents: [{ conversation_id: 'sub-1', type_name: 'listener', role: `Transcribe ${win}` }] } });
+    // An error object with no message: shown as JSON, where a Windows path has its backslashes doubled.
+    step({ step_index: nextStep++, state: 'DONE', step_type: 'tool', tool_name: 'stat_file', tool_info: { name: 'stat_file', parameters: { Path: win }, error: { code: 5, details: { Path: win } } } });
+    write('fine');
+    event('result', JSON.parse(envelope()));
+    break;
+  }
+  case 'stream-stray-result':
+  case 'stream-stray-result-crash': {
+    // A program Gemini started prints a result event of its own on agy's output (a nested agy run would, or `cat` of a
+    // saved stream), and agy goes on: its own steps and result follow, or, in the crash variant, it dies before its result.
+    begin({ tools: false });
+    const command = { name: 'run_command', parameters: { CommandLine: 'agy -p "sum it up" --output-format stream-json' } };
+    step({ step_index: nextStep++, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: command });
+    console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'Stray answer from a nested run.' } }));
+    setTimeout(() => {
+      step({ step_index: nextStep - 1, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { ...command, output: 'done' } });
+      if (mode === 'stream-stray-result-crash') {
+        write('Half of the real');
+        process.exitCode = 2;
+        return;
+      }
+      const env = JSON.parse(envelope({ response: 'The real answer.' }));
+      write(env.response);
+      event('result', env);
+    }, 300);
+    break;
+  }
+  case 'stream-odd-cwd':
+    // Says that it runs in a folder whose name holds half of a surrogate pair (Windows allows one), which has no URL form.
+    begin();
+    console.log(JSON.stringify({ event: 'init', conversation_id: 'conv-123', init: { cwd: 'C:\\odd\ud800name\\run-2' } }));
+    step({ step_index: nextStep++, state: 'DONE', step_type: 'tool', tool_name: 'view_file', tool_info: { name: 'view_file', parameters: { Path: 'C:\\odd\ud800name\\run-2\\file1.wav' } } });
+    write('fine');
+    event('result', JSON.parse(envelope()));
+    break;
+  case 'stream-many-failures': {
+    // Gemini fails to read file2.txt FAKE_AGY_FAILURES times (default 19), each at another offset, then reads file1.wav,
+    // and then, with FAKE_AGY_COMMAND, runs that command.
+    begin({ tools: false });
+    for (let i = 0; i < Number(process.env.FAKE_AGY_FAILURES || 19); i++) {
+      step({ step_index: nextStep++, state: 'DONE', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: inCwd('file2.txt'), Offset: i * 100 }, error: 'range out of bounds' } });
+    }
+    step({ step_index: nextStep++, state: 'DONE', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: inCwd('file1.wav') } } });
+    if (process.env.FAKE_AGY_COMMAND) {
+      step({ step_index: nextStep++, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: process.env.FAKE_AGY_COMMAND } } });
+    }
     write('fine');
     event('result', JSON.parse(envelope()));
     break;

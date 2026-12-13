@@ -11,7 +11,7 @@
 //                          A name such as narration-check finds the schema bundled in ../schemas from any folder.
 //   --model <id>           a Gemini model from `agy models` (default: the CLAUMINI_MODEL variable, else agy's own default)
 //   --timeout <minutes>    the most the whole call may take, waiting for another run included (default 20, or 10 with
-//                          --image); agy itself gets what is left, at least half of it
+//                          --image; at most 1440, a day); agy itself gets what is left, at least half of it
 //   --keep-names           show Gemini the original file names (made safe) instead of file1, file2, ...
 //   --image <path>         generate one image and save it here
 //   --progress             say on stderr what Gemini is doing, in short lines for a person (the default when stderr is a
@@ -47,9 +47,9 @@
 //   outside the run folder). An existing file is never replaced: the image then gets -2, -3, ... in its name. "note"
 //   says when the name or the extension had to change (agy's images are JPEGs, so hero.png becomes hero.jpg).
 //   "tools" lists the tools Gemini used and what it gave them, [{"tool", "input", "error"}], repeats left out: every
-//   attached file should show up in the input of a tool that reads files. A list longer than 20 keeps every failure, the
-//   first use of each tool and the first that names each attached file, then the others in order as far as they fit;
-//   "tools_omitted" then counts what it left out, so the list is incomplete.
+//   attached file should show up in the input of a tool that reads files. A list longer than 20 keeps the first use of
+//   each tool and the first that names each attached file, then failures, then the others in order, as far as they
+//   fit; "tools_omitted" then counts what it left out, so the list is incomplete.
 //   "denied" is added when agy refused some of Gemini's actions on its own (its permission settings decide that); each
 //   of those is in "tools" too, with its error.
 //   {"ok": false, "error": "<what went wrong>", "exit": <code>, "partial": "<text>", "files": {...}, "tools": [...]}
@@ -61,17 +61,20 @@
 // account, or stuck while starting (each needs the user), 4 quota or rate limit, 5 timed out, 6 Google suspended the
 // account's Antigravity access (stop every run; only the user can appeal), 129, 130 or 143 stopped by a signal (143
 // also for --stop-on-stdin-close; stderr then says what stopped it). A stop after Gemini's answer was in still prints
-// the answer, with exit code 0.
+// the answer, with exit code 0. After a stop, the run ends once its line on stdout is out, or once nothing has read any
+// of it for a second: stderr then says it could not be written whole, and exit code 0 becomes 1.
 // agy is asked for --output-format stream-json, so the script sees each step as it happens. agy that has printed no
 // event on stdout for 8 minutes after it was started (or for the whole time limit, when that is shorter) is stuck
 // before Gemini began (agy itself waits up to 5 minutes for each MCP server to connect; a longer timeoutSeconds in its
-// MCP settings makes this longer, and -1, or settings that cannot be read, turn the check off): it is stopped, with
-// exit code 3. CLAUMINI_START_LIMIT_MINUTES sets that limit (0 turns it off). CLAUMINI_AGY_OUTPUT=json asks agy for its
-// one JSON answer at the end instead: the progress then only says that the run waits, starts, is still working and has
-// answered, and there are no tools, no partial text from pieces and no such check. Needs Node
-// 18.3+ and `agy` signed in (`agy login`). Set AGY to its path if it is not on PATH. An AGY path ending in .js, .mjs or
-// .cjs is run with Node (the tests use this to stand in a fake agy). CLAUMINI_TMP moves the temp folders (default: a
-// private folder of your own under the system's temporary folder).
+// MCP settings makes this longer, and -1, or MCP settings that are not valid JSON (comments and trailing commas are
+// fine), turn the check off): it is stopped, with exit code 3. CLAUMINI_START_LIMIT_MINUTES sets that limit (0 turns
+// it off). agy's own answer is the last event it prints: a step after an answer shows that a program Gemini started
+// printed that one. CLAUMINI_AGY_OUTPUT=json asks agy for its one JSON answer at the end instead: the progress then
+// only says that the run waits, starts, is still working and has answered; there are no tools, no partial text from
+// pieces and no such check; and an answer that a program Gemini started printed is taken for agy's when agy's own does
+// not follow within 30 seconds. Needs Node 18.3+ and `agy` signed in (`agy login`). Set AGY to its path if it is not
+// on PATH. An AGY path ending in .js, .mjs or .cjs is run with Node (the tests use this to stand in a fake agy).
+// CLAUMINI_TMP moves the temp folders (default: a private folder of your own under the system's temporary folder).
 import { spawn, spawnSync } from 'node:child_process';
 import {
   closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
@@ -140,8 +143,8 @@ function readOptions() {
 // it printed has been read.
 // watch follows agy's output; question is set while a question (not an image) is being answered, so that a run that is
 // stopped can still report what Gemini had written. answered is set once Gemini's whole answer is in, while agy may still
-// take a while to exit; finishNow then ends that wait.
-const active = { child: null, running: null, cleanups: [], watch: null, question: null, answered: false, finishNow: null, over: false };
+// take a while to exit; finishNow then ends that wait. began is when agy was started.
+const active = { child: null, running: null, cleanups: [], watch: null, question: null, answered: false, finishNow: null, over: false, began: null };
 function cleanUp() {
   for (const f of active.cleanups.splice(0).reverse()) f();
 }
@@ -149,8 +152,9 @@ function cleanUp() {
 // A reader that has gone away (its end of a pipe closed) must not crash the run halfway, which would leave agy running
 // and the copies behind: what cannot be written is dropped, and the run ends as it would have.
 // A reader that has gone away (EPIPE) is no failure of the run; any other failure to write the result (a full disk) is.
-let outputFailed = false;
+let outputFailed = false, readerGone = false;
 process.stdout.on('error', (e) => {
+  if (e.code === 'EPIPE') readerGone = true;
   if (e.code === 'EPIPE' || outputFailed) return;
   outputFailed = true;
   process.exitCode = EXIT.failed;
@@ -160,11 +164,12 @@ process.stderr.on('error', () => {});
 // stdout gets one JSON line at most: whichever comes first of the answer, or of what Gemini had written when the run
 // failed or was stopped. Strings stay as JSON gives them, except that characters a terminal could act on (C1 controls)
 // or that could reorder what a person sees (bidirectional overrides) are written as \u escapes.
-let written = null;
+// flushed: the line has gone out (or failed to), so nothing of it is left to write.
+let written = null, flushed = false;
 const toJson = (value) => JSON.stringify(value)
   .replace(/[\u0080-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 function write(value) {
-  if (!written) written = new Promise((resolve) => { process.stdout.write(`${toJson(value)}\n`, () => resolve()); });
+  if (!written) written = new Promise((resolve) => { process.stdout.write(`${toJson(value)}\n`, () => { flushed = true; resolve(); }); });
   return written;
 }
 
@@ -172,7 +177,8 @@ function write(value) {
 // stop ends it at once. A copy that comes within a second of the first is not a second one: a terminal's Ctrl+C
 // reaches this script and the script that started it, which passes the signal on as well. The lock is let go only
 // once agy has stopped, or the next run's agy could start beside it.
-let stopping = 0, stopped = 0, ended = false;
+// stoppedAfterAnswer: a stop came once the answer was in, so the run goes as soon as that answer is out (see main).
+let stopping = 0, stopped = 0, ended = false, stoppedAfterAnswer = false;
 function requestStop(code, why) {
   if (active.over) {
     // The run has given its result: let that out and go.
@@ -190,6 +196,7 @@ function requestStop(code, why) {
     if (running && !stopping) active.finishNow();
     else { if (running) killTree(child, 'SIGKILL'); endGroup(); }
     stopping = performance.now();
+    stoppedAfterAnswer = true;
     return;
   }
   stopped = code;
@@ -219,29 +226,36 @@ function endWith(code, why) {
   ended = true;
   cleanUp();
   const record = partialRecord(code, `stopped by ${why} before Gemini had finished`, active.watch);
-  process.stderr.write(`Stopped by ${why} before Gemini had finished.${record ? ' What it had written is on stdout, in the line with "partial".' : ''}`
-    + `${why === STDIN_CLOSED ? ' With --stop-on-stdin-close, keep standard input open for as long as the answer is wanted.' : ''}\n`);
+  process.stderr.write(`${printableLines(`Stopped by ${why} before Gemini had finished.${record ? `\n${quoted(record)}` : ''}`
+    + `${why === STDIN_CLOSED ? '\nWith --stop-on-stdin-close, keep standard input open for as long as the answer is wanted.' : ''}`)}\n`);
   if (record) write(record);
   exitWhenOut(code);
 }
 // Exit with this code once the line on stdout is out: when the pipe has taken all of it, or once it has taken nothing
-// more for a second (nobody reads it), and after 10 seconds at most.
+// more for a second (nobody reads it). A line that did not go out whole is no result: stderr says so, and the exit
+// code is 1 where it would have been 0.
 let leaving = false;
 function exitWhenOut(code) {
   if (leaving) return;
   leaving = true;
-  const leave = () => process.exit(outputFailed && !code ? EXIT.failed : code);
+  const leave = () => {
+    if (written && !flushed && !outputFailed && !readerGone) {
+      process.stderr.write('could not write the whole result to standard output: nothing read it after the stop\n');
+      process.exit(code || EXIT.failed);
+    }
+    process.exit(outputFailed && !code ? EXIT.failed : code);
+  };
   if (!written) leave();
   written.then(leave);
   process.stdout.once('error', leave);
-  // How much is still to go out: libuv's own count, where Node shows it, moves as the pipe takes the line in parts.
+  // How much is still to go out: libuv's own count, where Node shows it, moves as the pipe takes the line in parts. A
+  // reader that keeps taking it, however slowly, gets all of it.
   const left = () => { const h = process.stdout._handle; return h && typeof h.writeQueueSize === 'number' ? h.writeQueueSize : process.stdout.writableLength; };
   let before = left(), still = 0;
   setInterval(() => {
     const now = left();
     if (now < before) { before = now; still = 0; } else if ((still += 250) >= 1000) leave();
   }, 250);
-  setTimeout(leave, 10000);
 }
 for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) process.on(signal, () => requestStop(code, signal));
 // After a stop, the main flow has nothing more to say: the stop ends the run (see endWith).
@@ -305,7 +319,8 @@ function startLimit() {
   return (longest + 180) * 1000;
 }
 // The MCP servers agy connects to in every run: those in its own settings, and those its plugins bring. null when a
-// settings file cannot be read: how long its servers may take to connect is not known then.
+// settings file is not valid JSON: how long its servers may take to connect is not known then. A file that cannot be
+// opened at all is passed over, as agy itself (run by the same user) cannot read it either.
 function mcpServers() {
   const config = path.join(os.homedir(), '.gemini', 'config');
   const files = [path.join(config, 'mcp_config.json')];
@@ -334,7 +349,7 @@ function mcpServers() {
   return servers;
 }
 // JSON as people write it by hand, with comments and trailing commas; undefined when it still cannot be read. An empty
-// file holds nothing.
+// file, or one with only comments, holds nothing.
 function looseJson(text) {
   const t = text.replace(/^\uFEFF/, '');
   if (!t.trim()) return {};
@@ -368,6 +383,7 @@ function looseJson(text) {
     blank.exec(src);
     return { text: /[}\]]/.test(src[blank.lastIndex] || '') ? '' : ',', next: i };
   });
+  if (!clean.trim()) return {};
   try { return JSON.parse(clean); } catch { return undefined; }
 }
 
@@ -385,8 +401,13 @@ function say(kind, f) {
     case 'started': return `Gemini started${f.model ? ` (${f.model})` : ''}`;
     case 'tool': return `Gemini ${f.state === 'started' ? 'is using' : 'used'} ${f.tool}${f.input ? `: ${f.input}` : ''}${f.error ? ` (failed: ${f.error})` : ''}`;
     case 'writing': return `Gemini is writing its answer (${f.chars.toLocaleString('en-US')} characters so far)`;
-    // Before agy has said anything (in json mode, until the end) nothing is known of Gemini: only that agy runs.
-    case 'working': return `${active.watch && active.watch.started ? 'Gemini' : 'agy'} is still working (${plural(Math.max(1, Math.round(f.seconds / 60)), 'minute')} so far)`;
+    case 'working': {
+      // Counted from agy's start, without the wait for another run. Before agy has said anything nothing is known of
+      // Gemini: agy is still starting then, or, in json mode (where it says nothing until the end), still working.
+      const minutes = plural(Math.max(1, Math.round((active.began == null ? f.seconds : (performance.now() - active.began) / 1000) / 60)), 'minute');
+      if (active.watch && active.watch.started) return `Gemini is still working (${minutes} so far)`;
+      return `agy is still ${STREAM ? 'starting' : 'working'} (${minutes} so far)`;
+    }
     case 'answered': return 'Gemini answered';
     default: return kind;
   }
@@ -414,12 +435,14 @@ function watchAgy(dir) {
   // macOS.
   const names = new Set([dir, real(dir)]);
   let folder = null;
+  // A name with half of a surrogate pair in it (Windows allows one) has no URL form: encodeURI throws on it.
+  const urlForms = (p) => { try { const u = encodeURI(p); return [u, u.replace(/:/g, '%3A')]; } catch { return []; } };
   const folderPattern = () => {
     if (folder) return folder;
     const forms = new Set();
     for (const d of names) {
       const slashed = d.replace(/\\/g, '/');
-      for (const f of [d, slashed, encodeURI(slashed), encodeURI(slashed).replace(/:/g, '%3A')]) if (f.replace(/[\\/]+$/, '')) forms.add(f.replace(/[\\/]+$/, ''));
+      for (const f of [d, slashed, ...urlForms(slashed)]) if (f.replace(/[\\/]+$/, '')) forms.add(f.replace(/[\\/]+$/, ''));
     }
     const alternatives = [...forms].sort((a, b) => b.length - a.length).map((f) => f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     folder = new RegExp(`(?:file://)?/?(?:${alternatives.join('|')})(?:[\\\\/]|(?![\\w.-]))`, process.platform === 'linux' ? 'g' : 'gi');
@@ -466,7 +489,10 @@ function watchAgy(dir) {
     const tool = clip(String(name), 80);
     const input = info.parameters ? inputOf(info.parameters) : clip(strip(agents.map((a) => [a.type_name, a.role].filter(Boolean).join(': ')).join('; ')));
     const e = info.error;
-    const error = e ? clip(strip(typeof e === 'object' ? e.message || e.type || JSON.stringify(e) : e).replace(/\s+/g, ' ').trim()) : '';
+    // An error object with no message is shown as JSON, its strings stripped first (JSON doubles the backslashes of a
+    // Windows path, which the folder pattern then misses).
+    const said = !e ? '' : typeof e !== 'object' ? strip(e) : e.message || e.type ? strip(e.message || e.type) : JSON.stringify(stripAll(e));
+    const error = clip(String(said).replace(/\s+/g, ' ').trim());
     const done = u.state !== 'ACTIVE';
     // One step can hold several calls (agy runs independent reads together): they differ in what they were given.
     let call = calls.find((c) => c.index === index && c.tool === tool && (c.input === input || !c.input || !input));
@@ -483,7 +509,8 @@ function watchAgy(dir) {
     }
   };
   return {
-    // One line of output; true when it carried the final envelope.
+    // One line of output: 'answer' when it carried an envelope (the last one counts), 'more' when agy went on after
+    // one, so that the one before was not agy's own answer; false otherwise.
     line(text) {
       const t = text.trim();
       if (!t.startsWith('{')) return false;
@@ -497,10 +524,14 @@ function watchAgy(dir) {
         started = true;
         envelope = v;
         if (complete(envelope)) progress('answered');
-        return true;
+        return 'answer';
       }
       started = true;
       events = true;
+      // agy's own result is the last thing it prints: a start or a step after a result shows that the result came from
+      // something else (a program Gemini started, printing on agy's output).
+      const more = envelope !== null && (v.event === 'init' || v.event === 'step_update');
+      if (more) envelope = null;
       if (v.event === 'init') {
         const init = v.init && typeof v.init === 'object' ? v.init : {};
         if (typeof init.cwd === 'string' && init.cwd) { names.add(init.cwd); folder = null; }
@@ -513,9 +544,9 @@ function watchAgy(dir) {
       else if (v.event === 'result' && isEnvelope(v.result)) {
         envelope = v.result;
         if (complete(envelope)) progress('answered');
-        return true;
+        return 'answer';
       }
-      return false; // an event this script does not know
+      return more ? 'more' : false; // or an event this script does not know
     },
     get envelope() { return envelope; },
     // Whether agy streamed its steps as events (stream-json).
@@ -526,8 +557,8 @@ function watchAgy(dir) {
     subagents: () => [...subagents],
     // What Gemini had written of its answer, in the order the pieces came.
     text: () => [...texts.values()].join('\n\n').trim(),
-    // The tools Gemini used, for the output: repeats left out, at most MAX_TOOLS. A longer list keeps every failure,
-    // the first use of each tool and the first that names each attached file (names), then as many others as fit, in
+    // The tools Gemini used, for the output: repeats left out, at most MAX_TOOLS. A longer list keeps the first use of
+    // each tool and the first that names each attached file (names), then failures, then others, as many as fit, in
     // the order they came; tools_omitted says how many were left out.
     record(names = []) {
       const list = [], keys = new Set();
@@ -541,12 +572,12 @@ function watchAgy(dir) {
       if (list.length <= MAX_TOOLS) return { tools: list };
       const keep = new Set();
       const add = (i) => { if (i >= 0 && keep.size < MAX_TOOLS) keep.add(i); };
-      list.forEach((t, i) => { if (t.error) add(i); });
+      for (const tool of new Set(list.map((t) => t.tool))) add(list.findIndex((t) => t.tool === tool));
       for (const name of names) {
         const named = new RegExp(`(?<![\\p{L}\\p{N}_-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_-])`, 'u');
         add(list.findIndex((t) => named.test(t.input || '')));
       }
-      for (const tool of new Set(list.map((t) => t.tool))) add(list.findIndex((t) => t.tool === tool));
+      list.forEach((t, i) => { if (t.error) add(i); });
       for (let i = 0; i < list.length; i++) add(i);
       return { tools: list.filter((_, i) => keep.has(i)), tools_omitted: list.length - keep.size };
     },
@@ -584,6 +615,7 @@ function runAgy(args, cwd, minutes, onStart = () => {}) {
       return;
     }
     const began = performance.now();
+    active.began = began;
     active.child = child;
     if (child.pid) onStart(child.pid);
     const ms = minutes * 60000;
@@ -594,6 +626,9 @@ function runAgy(args, cwd, minutes, onStart = () => {}) {
     active.watch = watch;
     let out = '', err = '', timedOut = false, stuck = false, stoppedAfter = 0, settled = false, scanned = 0, answeredAt = null, lastData = null, lingered = false;
     const timers = [];
+    // One line of agy's output, read by watch: a line it cannot make sense of is passed over, never a crash that would
+    // leave agy running.
+    const scan = (line) => { try { return watch.line(line); } catch { return false; } };
     const done = (result) => {
       if (settled) return;
       settled = true;
@@ -602,7 +637,11 @@ function runAgy(args, cwd, minutes, onStart = () => {}) {
       active.answered = false;
       active.finishNow = null;
       // A last line without a newline at its end still counts.
-      if (answeredAt === null && scanned < out.length && watch.line(out.slice(scanned))) answeredAt = performance.now();
+      if (scanned < out.length) {
+        const seen = scan(out.slice(scanned));
+        if (seen === 'answer') answeredAt = performance.now();
+        else if (seen === 'more') answeredAt = null;
+      }
       // Nothing agy left behind may keep this script waiting.
       child.stdout.destroy();
       child.stderr.destroy();
@@ -620,29 +659,42 @@ function runAgy(args, cwd, minutes, onStart = () => {}) {
       timers.push(setTimeout(() => { killTree(child, 'SIGKILL'); done({ code: null }); }, 5000));
     };
     // The answer is in, and agy is only slow to exit: stop it, and wait until it is gone (at most 5 seconds; on
-    // Windows its folder cannot be removed before).
+    // Windows its folder cannot be removed before). agy stopped so has answered: it counts as having exited cleanly.
     const finishNow = () => {
       if (lingered) return;
       lingered = true;
       killTree(child, 'SIGTERM');
-      timers.push(setTimeout(() => { killTree(child, 'SIGKILL'); done({ code: 0 }); }, 5000));
+      timers.push(setTimeout(() => { killTree(child, 'SIGKILL'); done({ code: exitCode(null) }); }, 5000));
+    };
+    const exitCode = (code) => (lingered && answeredAt !== null ? 0 : code);
+    // agy can take a while to exit after answering, and has been known not to exit at all: once a whole answer line is
+    // in, give it 30 seconds (less for very short runs) to finish on its own. A later answer line counts instead (the
+    // time starts again), and agy going on after one shows it was not agy's (see watchAgy): then nothing is answered.
+    let finishTimer = null;
+    const answer = (seen) => {
+      if (seen === 'answer') {
+        answeredAt = performance.now();
+        active.answered = complete(watch.envelope);
+        active.finishNow = finishNow;
+        clearTimeout(finishTimer);
+        finishTimer = setTimeout(finishNow, Math.min(30000, Math.max(1000, ms / 2)));
+        timers.push(finishTimer);
+      } else if (seen === 'more' && answeredAt !== null) {
+        answeredAt = null;
+        active.answered = false;
+        active.finishNow = null;
+        clearTimeout(finishTimer);
+      }
     };
     child.stdout.setEncoding('utf8'); // decode as a stream: a character split between two chunks stays intact
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => {
       out += d;
       lastData = performance.now();
-      // agy can take a while to exit after answering, and has been known not to exit at all: once a whole answer line
-      // is in, give it 30 seconds (less for very short runs) to finish on its own.
-      for (let nl = out.indexOf('\n', scanned); answeredAt === null && nl >= 0; nl = out.indexOf('\n', scanned)) {
+      for (let nl = out.indexOf('\n', scanned); nl >= 0; nl = out.indexOf('\n', scanned)) {
         const line = out.slice(scanned, nl);
         scanned = nl + 1;
-        if (watch.line(line)) {
-          answeredAt = performance.now();
-          active.answered = complete(watch.envelope);
-          active.finishNow = finishNow;
-          timers.push(setTimeout(finishNow, Math.min(30000, Math.max(1000, ms / 2))));
-        }
+        answer(scan(line));
       }
     });
     child.stderr.on('data', (d) => { err += d; });
@@ -671,14 +723,14 @@ function runAgy(args, cwd, minutes, onStart = () => {}) {
     }, ms + Math.min(60000, Math.max(2000, ms))));
     child.on('error', (e) => done({ code: null, spawnError: e }));
     // A run that answered and then had to be stopped still counts as finished.
-    child.on('close', (code) => done({ code: lingered ? 0 : code }));
+    child.on('close', (code) => done({ code: exitCode(code) }));
     // Something agy started may keep the output open after agy itself has exited. On macOS and Linux it is in agy's
     // process group, so end that group (its id is not reused while any member is left); then stop reading.
     child.on('exit', (code) => {
       if (settled) return;
       timers.push(setTimeout(() => {
         if (process.platform !== 'win32') { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* nothing left */ } }
-        done({ code: lingered ? 0 : code });
+        done({ code: exitCode(code) });
       }, 2000));
     });
   });
@@ -767,15 +819,17 @@ function partialRecord(exit, error, watch, env = watch && watch.envelope) {
   };
 }
 
+// What stderr says of a partial record, for those who read only stderr: the start of the text, and where the rest is.
+const quoted = (record) => `Gemini had begun to answer, unfinished and unchecked: "${clip(record.partial.replace(/\s+/g, ' ').trim(), 300)}" `
+  + '(the text is on stdout, in the line with "partial").';
 // Stop with this problem; a question that Gemini had begun to answer leaves its text on stdout first (see partialRecord),
-// and the message quotes its start for those who read only stderr.
+// and the message quotes its start.
 function failWithPartial([code, message], r, env) {
   const record = partialRecord(code, message, r.watch, env);
   active.question = null;
   if (!record) stop(code, message);
   write(record);
-  stop(code, `${message}\nGemini had begun to answer, unfinished and unchecked: "${clip(record.partial.replace(/\s+/g, ' ').trim(), 300)}" `
-    + '(the text is on stdout, in the line with "partial").');
+  stop(code, `${message}\n${quoted(record)}`);
 }
 
 // Turn a failed run into an exit code and a message that says what to do next. The reason is looked for only in what
@@ -1306,7 +1360,8 @@ async function main() {
   if (values.help) { process.stdout.write(`${helpText()}\n`); return EXIT.ok; }
   const prompt = readPrompt(values);
   const minutes = values.timeout == null ? (values.image != null ? 10 : 20) : Number(values.timeout);
-  if (!(minutes > 0)) stop(EXIT.usage, '--timeout must be a positive number of minutes');
+  // A day at most: far longer than any run takes, and far below what a timer can hold (about 24 days).
+  if (!(minutes > 0 && minutes <= 1440)) stop(EXIT.usage, '--timeout must be a positive number of minutes, at most 1440 (a day)');
   const model = values.model || process.env.CLAUMINI_MODEL || '';
   if ([values.progress, values['progress-json'], values.quiet].filter(Boolean).length > 1) {
     stop(EXIT.usage, 'give only one of --progress, --progress-json and --quiet');
@@ -1341,10 +1396,15 @@ async function main() {
 }
 
 // Set the exit code instead of calling process.exit(), so output written to a pipe is never cut short.
-main().then((code) => { process.exitCode = outputFailed ? EXIT.failed : code; }, (e) => {
+// A stop that came once the answer was in still wants the run to end: it goes once its line is out, read or not.
+main().then((code) => {
+  process.exitCode = outputFailed ? EXIT.failed : code;
+  if (stoppedAfterAnswer) exitWhenOut(process.exitCode);
+}, (e) => {
   active.over = true;
   if (stopped) return; // the stop ends the run (see endWith)
   // A message may quote agy or Gemini: nothing in it may act on the terminal.
   process.stderr.write(`${printableLines(e instanceof Stop ? e.message : (e && e.stack) || e)}\n`);
   process.exitCode = e instanceof Stop ? e.code : EXIT.failed;
+  if (stoppedAfterAnswer) exitWhenOut(process.exitCode);
 });

@@ -41,7 +41,8 @@ const isPaid = (name) => PAID_ENV.includes(name.toUpperCase()) || /^CLAUDE_CODE_
 // waiting its turn), and the server exits once the last of them has ended and its page has had the last line, or after
 // 10 seconds. A second signal hurries them: ask_gemini.mjs gets a stop signal, which ends agy at once and still removes
 // the copies (on Windows its whole tree ends, and the next run removes them), anything else ends at once, and the
-// server exits within 3 seconds. A third exits at once.
+// server exits within 3 seconds. ask_gemini.mjs takes a stop that comes within a second of the first for a copy of it,
+// so that signal waits until a second and a half after its input was ended. A third signal exits at once.
 const children = new Map();
 let stopping = null, signals = 0, open = 0; // open: requests that the page still waits on
 const endTree = (child) => spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
@@ -96,10 +97,15 @@ function run(cmd, args, { input = '', cwd, env = process.env, timeoutMs = 30 * 6
     // On Windows ask_gemini.mjs starts detached, so that it outlives a server that is killed and cleans up (see above).
     const child = spawn(file, argv, { cwd, env, shell, windowsHide: true, detached: stopsWhenInputEnds && process.platform === 'win32' });
     // On Windows the child may be cmd.exe, so end the whole tree or the real program keeps running.
-    const askToStop = stopsWhenInputEnds ? () => child.stdin.end()
+    let inputEnded = null;
+    const askToStop = stopsWhenInputEnds ? () => { inputEnded ??= performance.now(); child.stdin.end(); }
       : (sig = 'SIGTERM') => { if (process.platform === 'win32') endTree(child); else { try { child.kill(sig); } catch { /* gone */ } } };
-    // Asked a second time: ask_gemini.mjs ends agy at once on a stop signal and still removes its copies.
-    const again = stopsWhenInputEnds && process.platform !== 'win32' ? () => { try { child.kill('SIGTERM'); } catch { /* gone */ } } : () => endNow(child);
+    // Asked a second time: ask_gemini.mjs ends agy at once on a stop signal and still removes its copies. A stop
+    // within a second of the first counts as a copy of it, so the signal waits until a second and a half after the
+    // input was ended.
+    const again = stopsWhenInputEnds && process.platform !== 'win32'
+      ? () => setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* gone */ } }, Math.max(0, 1500 - (performance.now() - (inputEnded ?? -Infinity))))
+      : () => endNow(child);
     children.set(child, { askToStop, again });
     let out = '', err = '', partLine = '', hard = null;
     child.stdout.setEncoding('utf8');

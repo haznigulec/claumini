@@ -253,7 +253,7 @@ test('a second stop signal ends a review whose agy is slow to stop at once, and 
   const stopped = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
   const start = Date.now();
   child.kill('SIGTERM');
-  await sleep(1500);
+  await sleep(300); // as a quick second Ctrl+C would: well within the second in which ask_gemini.mjs takes it for a copy
   child.kill('SIGTERM');
   assert.equal(await stopped, 143);
   assert.ok(Date.now() - start < 4500, `took ${Date.now() - start} ms`);
