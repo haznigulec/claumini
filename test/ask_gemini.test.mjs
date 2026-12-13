@@ -23,7 +23,8 @@ const log = path.join(work, 'agy-call.json');
 // A home folder of its own, so no real agy settings or pictures under ~/.gemini are ever read.
 const home = path.join(work, 'home');
 mkdirSync(home);
-after(() => rmSync(work, { recursive: true, force: true }));
+// Windows may hold a file a moment longer (a run that ends, a virus scan), hence the retries.
+after(() => rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
@@ -45,7 +46,13 @@ const lastCall = () => JSON.parse(readFileSync(log, 'utf8'));
 function file(rel, content = 'RIFF') {
   const p = path.join(work, rel);
   mkdirSync(path.dirname(p), { recursive: true });
-  writeFileSync(p, content);
+  for (let i = 0; ; i++) {
+    try { writeFileSync(p, content); break; } catch (e) {
+      // Windows refuses to write a file another process has open for a moment (a virus scan, say).
+      if (process.platform !== 'win32' || !['EBUSY', 'EPERM'].includes(e.code) || i >= 20) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
   return p;
 }
 
@@ -1386,9 +1393,11 @@ test('agy that prints no event within the whole time limit was stuck, not slow',
 test('a run that waits for another says so at least once a minute', async () => {
   const own = path.join(work, 'beat-lock-runs');
   const env = { CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow', FAKE_AGY_DELAY_MS: '1500', FAKE_AGY_TIMES: path.join(work, 'beat-wait.jsonl'), CLAUMINI_TEST_HEARTBEAT_MS: '200' };
-  const first = startAsk(['--prompt', 'x', file('a.wav')], env);
+  // One file for both: writing it again while the first run copies it fails on Windows.
+  const input = file('a.wav');
+  const first = startAsk(['--prompt', 'x', input], env);
   await until(() => existsSync(path.join(own, 'agy.lock')), 'the first run has the turn');
-  const second = await startAsk(['--progress-json', '--prompt', 'x', file('a.wav')], env).done;
+  const second = await startAsk(['--progress-json', '--prompt', 'x', input], env).done;
   assert.equal((await first.done).code, 0);
   assert.equal(second.code, 0, second.err);
   const waits = progressEvents(second.err).filter((e) => e.progress === 'waiting');

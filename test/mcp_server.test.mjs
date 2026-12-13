@@ -24,7 +24,7 @@ const log = path.join(work, 'agy-call.json');
 const servers = [];
 after(() => {
   for (const s of servers) if (s.child.exitCode === null && s.child.signalCode === null) s.child.kill('SIGKILL');
-  rmSync(work, { recursive: true, force: true });
+  rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); // Windows may hold a file a moment longer
 });
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
