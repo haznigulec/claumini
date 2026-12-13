@@ -32,8 +32,10 @@
 //                          that is closed from the start (< /dev/null, say) stops the run before agy starts.
 //   --no-links             for a program that checks paths before it passes them (the MCP server does): the files, a
 //                          --schema file and the folder of --image must have no symbolic link on their way, then and
-//                          when they are read or written. One that has become a link since is refused, not followed;
-//                          the files are read through a handle that follows no link.
+//                          when they are read or written. One that has become a link since is refused, not followed:
+//                          a file is opened from inside its checked folder, by its name, following no link (on
+//                          Windows, where each path is looked up again by name, the path is checked before and after
+//                          instead, and a folder swapped for a link and back again in between can still slip through).
 //   -h, --help             print this help
 //
 // Every run copies the files into a fresh temporary folder as file1.<ext>, file2.<ext>, ... in the order given, and
@@ -98,8 +100,8 @@ const USAGE = `usage: node ask_gemini.mjs (--prompt "..." | --prompt-file <path>
        node ask_gemini.mjs --image <out.png> (--prompt "..." | --prompt-file <path>) [--model <id>] [--timeout <minutes>] [--progress | --progress-json | --quiet] [--stop-on-stdin-close] [--no-links]`;
 const AGY = process.env.AGY || 'agy';
 // A folder per user: on Linux the temporary folder is shared, and another user's folder must not block or touch ours.
-const BASE = process.env.CLAUMINI_TMP
-  || path.join(os.tmpdir(), process.platform === 'win32' ? 'claumini' : `claumini-${process.getuid()}`);
+const BASE = path.resolve(process.env.CLAUMINI_TMP
+  || path.join(os.tmpdir(), process.platform === 'win32' ? 'claumini' : `claumini-${process.getuid()}`));
 const IMAGE = /\.(png|jpe?g|webp|gif)$/i;
 const AUDIO = /\.(wav|mp3|m4a|aac|flac|ogg|opus)$/i;
 // The request travels as one command-line argument: Linux allows 128 KiB (in bytes) for one argument, Windows about
@@ -1079,29 +1081,62 @@ async function takeTurn(minutes) {
 
 const safeName = (stem) => stem.normalize('NFC').replace(/[^\p{L}\p{N}._-]+/gu, '_').replace(/^[._]+|[._]+$/g, '') || 'file';
 
-// --no-links: the caller checked these paths, and they must still lead nowhere else when they are used. A file is read
-// through a handle that follows no link, once the handle and the path prove to be the same file: one swapped for a
-// link (or a folder on its way swapped for one) since the check is refused, not followed.
+// --no-links: the caller checked these paths, and they must still lead nowhere else when they are used. A file is
+// opened from inside its folder, by its name alone and with no link followed, once the folder this script is then in
+// proves to be the one named: the folders on the way are passed only by that change of folder, so on macOS and Linux
+// one swapped for a link at any moment is refused, never followed. Its path is then checked again by name, before and
+// after the file is read: on Windows, where Node looks every path up again by its name, that is the only check, and a
+// folder swapped for a link and back again between those looks can still slip through.
 let noLinks = false;
 const linkFree = (p) => { try { return realpathSync.native(p) === path.resolve(p); } catch { return false; } };
 const lexists = (p) => { try { lstatSync(p); return true; } catch { return false; } };
 const linked = (p) => stop(EXIT.usage, `${p} has a symbolic link on its way, or changed after it was checked, so it is not used (--no-links)`);
-function openNoLinks(file) {
-  let fd;
-  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0)); } catch (e) {
-    if (e.code === 'ELOOP' || e.code === 'EMLINK') linked(file);
-    stop(EXIT.usage, `${file} cannot be read (${e.code})`);
-  }
+// The folder this script is in, as it really is: on macOS and Linux, the one it holds, wherever its path now leads.
+const here = () => { try { return realpathSync.native('.'); } catch { return null; } };
+// Whether an open file is still the one at its path, with no link on the way.
+function stillThere(fd, file) {
   const opened = fstatSync(fd, { bigint: true });
   let named = null;
   try { if (linkFree(file)) named = lstatSync(file, { bigint: true }); } catch { /* gone */ }
-  if (!opened.isFile() || !named || named.dev !== opened.dev || named.ino !== opened.ino) { closeSync(fd); linked(file); }
+  return opened.isFile() && Boolean(named) && named.dev === opened.dev && named.ino === opened.ino;
+}
+function openNoLinks(given) {
+  const file = path.resolve(given);
+  let back = null;
+  try { back = process.cwd(); } catch { /* the folder this ran in is gone; the paths here are all whole */ }
+  let fd = null;
+  try {
+    try { process.chdir(path.dirname(file)); } catch (e) {
+      if (e.code === 'ELOOP') linked(file);
+      stop(EXIT.usage, `${file} cannot be read (${e.code})`);
+    }
+    if (here() !== path.dirname(file)) linked(file);
+    try { fd = openSync(path.basename(file), constants.O_RDONLY | (constants.O_NOFOLLOW || 0)); } catch (e) {
+      if (e.code === 'ELOOP' || e.code === 'EMLINK') linked(file);
+      stop(EXIT.usage, `${file} cannot be read (${e.code})`);
+    }
+  } finally {
+    if (back) try { process.chdir(back); } catch { /* gone meanwhile */ }
+  }
+  if (!stillThere(fd, file)) { closeSync(fd); linked(file); }
   return fd;
+}
+// Read with openNoLinks, then check the path once more.
+function readNoLinks(file) {
+  const fd = openNoLinks(file);
+  try {
+    const text = readFileSync(fd, 'utf8');
+    if (!stillThere(fd, file)) linked(file);
+    return text;
+  } finally {
+    closeSync(fd);
+  }
 }
 async function copyNoLinks(src, dest) {
   const fd = openNoLinks(src);
   try {
     await pipeline(createReadStream(src, { fd, autoClose: false }), createWriteStream(dest, { flags: 'wx' }));
+    if (!stillThere(fd, src)) linked(src);
   } finally {
     closeSync(fd);
   }
@@ -1170,10 +1205,8 @@ function findSchema(value) {
 function checkSchema(file) {
   if (!isFile(file)) stop(EXIT.usage, `schema not found: ${file}`);
   let text;
-  if (noLinks) {
-    const fd = openNoLinks(file);
-    try { text = readFileSync(fd, 'utf8'); } finally { closeSync(fd); }
-  } else text = readFileSync(file, 'utf8');
+  if (noLinks) text = readNoLinks(file);
+  else text = readFileSync(file, 'utf8');
   let schema;
   try { schema = JSON.parse(text); } catch (e) { stop(EXIT.usage, `schema is not valid JSON: ${file}: ${e.message}`); }
   if (!schema || schema.type !== 'object') stop(EXIT.usage, `agy needs a schema whose root is {"type": "object"}: ${file}`);
@@ -1331,8 +1364,9 @@ function saveImageNoLinks(found, stem, ext) {
   let at = path.dirname(stem);
   const rest = [];
   while (!lexists(at) && path.dirname(at) !== at) { rest.unshift(path.basename(at)); at = path.dirname(at); }
-  const check = () => { if (realpathSync.native('.') !== at) throw new Error(`${at} has a symbolic link on its way now, or changed after it was checked`); };
-  const back = process.cwd();
+  const check = () => { if (here() !== at) throw new Error(`${at} has a symbolic link on its way now, or changed after it was checked`); };
+  let back = null;
+  try { back = process.cwd(); } catch { /* the folder this ran in is gone; the paths here are all whole */ }
   try {
     process.chdir(at);
     check();
@@ -1346,7 +1380,7 @@ function saveImageNoLinks(found, stem, ext) {
     copyFileSync(found, name, constants.COPYFILE_EXCL);
     return path.join(at, name);
   } finally {
-    try { process.chdir(back); } catch { /* the folder this ran in is gone */ }
+    if (back) try { process.chdir(back); } catch { /* gone meanwhile */ }
   }
 }
 

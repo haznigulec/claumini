@@ -210,6 +210,13 @@ test('passes a bundled schema by name, a schema file in the project, or one give
   assert.equal(broken.result.isError, true);
   assert.match(texts(broken)[0], /^schema: the text is not valid JSON \(.*\); give the schema as an object$/);
   assert.ok(!existsSync(log), 'agy was not called');
+  // JSON text that is not an object is said to be so, not looked for as a file.
+  for (const [schema, what] of [['[{"type": "object"}]', 'a list'], [JSON.stringify(JSON.stringify(object)), 'a string \\(JSON written twice\\?\\)']]) {
+    const reply = await s.call('ask_gemini', { prompt: 'x', files: ['a.wav'], schema });
+    assert.equal(reply.result.isError, true);
+    assert.match(texts(reply)[0], new RegExp(`^schema: the JSON text holds ${what}, not an object; give the schema as an object$`));
+  }
+  assert.ok(!existsSync(log), 'agy was not called');
 
   // A folder in the project with a bundled schema's name does not hide that schema.
   mkdirSync(path.join(project, 'media-review'), { recursive: true });
@@ -689,6 +696,15 @@ test('makes an image in the project, never over a file, and can show it', async 
   assert.deepEqual(odd.result.content.map((c) => c.type), ['text', 'text']);
   assert.equal(texts(odd)[1], 'The image is not included here: it does not hold an image.');
   await plain.close();
+
+  // Showing an image does not move the folder the server works from: here the one it was started in (no --folder).
+  const started = serve({ args: [], cwd: project, env: { FAKE_AGY_MODE: 'image', FAKE_IMAGE_DIR: images, FAKE_IMAGE_BYTES: 'jpeg' } });
+  await started.start();
+  const shown = await started.call('generate_image', { prompt: 'x', path: 'assets/deep/shown.jpg', include_image: true });
+  assert.ok(shown.result.content.some((c) => c.type === 'image'), JSON.stringify(shown.result));
+  const next = await started.call('generate_image', { prompt: 'x', path: 'top.jpg' });
+  assert.match(texts(next)[0], new RegExp(`^Saved the image at ${escapeRe(path.join(project, 'top.jpg'))}\\.`));
+  await started.close();
 });
 
 test('check_setup gives the setup checklist', async () => {
@@ -727,6 +743,18 @@ test('answers what it cannot do with JSON-RPC errors, and a call it cannot make 
     assert.match(texts(reply)[0], pattern);
   }
   assert.equal(texts(await s.call('check_setup', { verbose: true }))[0], 'check_setup has no argument "verbose". It takes none.');
+  // Arguments that are not an object are refused, not taken for none: nothing runs.
+  for (const [name, args, kind] of [
+    ['ask_gemini', JSON.stringify({ prompt: 'Transcribe it', files: ['a.wav'] }), 'text'],
+    ['ask_gemini', [{ prompt: 'x' }], 'a list'],
+    ['generate_image', 5, 'a number'],
+    ['check_setup', 'verbose', 'text'],
+  ]) {
+    const reply = await s.call(name, args);
+    assert.equal(reply.result.isError, true, JSON.stringify(args));
+    assert.match(texts(reply)[0], new RegExp(`^${name} takes its arguments as an object of names and values, not as ${kind}\\. It takes `));
+  }
+  assert.match(texts(await s.call('ask_gemini', null))[0], /^prompt/, 'null is taken for no arguments');
   await s.close();
 });
 

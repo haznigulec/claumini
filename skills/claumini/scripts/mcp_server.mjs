@@ -19,7 +19,8 @@
 // starts with a dot, such as .git or .env) is sent, read as a schema or written. A path is judged by its name first, so
 // nothing outside the folders is touched, then by where it leads: a link counts by where it points, and one that points
 // outside is not followed. A relative path is taken from the first of those folders. ask_gemini.mjs gets real paths and
-// --no-links, so a file or folder that has become a link since it was checked is refused, not followed.
+// --no-links, so a file or folder that has become a link since it was checked is refused, not followed (on Windows, see
+// readImage: there a folder swapped for a link and back again in between two checks can still slip through).
 // Progress: when a call asks for it (a progressToken), what ask_gemini.mjs reports becomes progress notifications, at
 // least one a minute. Cancelling a call (notifications/cancelled) stops its run, agy too, and removes its copies; no
 // answer or progress comes for it then. When the client goes away (standard input closes, or a stop signal comes),
@@ -626,8 +627,17 @@ async function askGemini(call, a, onProgress) {
   if (a.keep_names) cli.push('--keep-names');
   // A schema may come as an object, or as JSON text (a client that sends every argument as a string).
   let schema = null;
-  if (typeof a.schema === 'string' && a.schema.trim().startsWith('{')) {
-    try { schema = JSON.parse(a.schema); } catch (e) { throw new CallError(`schema: the text is not valid JSON (${e.message}); give the schema as an object`); }
+  if (typeof a.schema === 'string' && /^[[{"]/.test(a.schema.trim())) {
+    let v;
+    try { v = JSON.parse(a.schema); } catch (e) {
+      if (a.schema.trim().startsWith('{')) throw new CallError(`schema: the text is not valid JSON (${e.message}); give the schema as an object`);
+    }
+    if (v !== undefined) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) {
+        throw new CallError(`schema: the JSON text holds ${Array.isArray(v) ? 'a list' : 'a string (JSON written twice?)'}, not an object; give the schema as an object`);
+      }
+      schema = v;
+    }
   } else if (a.schema && typeof a.schema === 'object' && !Array.isArray(a.schema)) schema = a.schema;
   else if (a.schema !== undefined && typeof a.schema !== 'string') throw new CallError('schema must be a JSON Schema object, the path of a .json file, or the name of a bundled schema');
   await rootsForCall();
@@ -656,21 +666,38 @@ const mimeOf = (b) => (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff ? 'image/
   : b[0] === 0x89 && b.toString('latin1', 1, 4) === 'PNG' ? 'image/png'
     : b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP' ? 'image/webp'
       : b.toString('latin1', 0, 4) === 'GIF8' ? 'image/gif' : null);
-// The new image, read back to show it: only in the folder the call was checked for, and through a handle that follows
-// no link, after checking that it and the path are the same file. Returns the bytes, or why there are none.
+// The new image, read back to show it: only in the folder the call was checked for. As ask_gemini.mjs does with
+// --no-links, it is opened from inside that folder, by its name alone and with no link followed, once the folder this
+// server is then in proves to be that one (so on macOS and Linux a folder on the way swapped for a link at any moment is
+// not followed), and its path is checked again by name before and after it is read (all that Windows can check). This
+// runs without a pause, so no other call sees the change of folder. Returns the bytes, or why there are none.
+const here = () => { try { return real('.'); } catch { return null; } };
+function sameFile(fd, file) {
+  const opened = fstatSync(fd, { bigint: true });
+  let named = null;
+  try { if (real(file) === file) named = lstatSync(file, { bigint: true }); } catch { /* gone */ }
+  return opened.isFile() && Boolean(named) && named.dev === opened.dev && named.ino === opened.ino;
+}
 function readImage(file, target) {
-  if (path.dirname(file) !== path.dirname(target)) return { why: 'it is not in the folder the call named' };
-  let fd;
-  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW || 0)); } catch (e) { return { why: `it could not be opened (${e.code})` }; }
+  const dir = path.dirname(target);
+  if (path.dirname(file) !== dir) return { why: 'it is not in the folder the call named' };
+  let back = null;
+  try { back = process.cwd(); } catch { return { why: 'the folder this server runs in is gone' }; }
+  let fd = null;
   try {
-    const opened = fstatSync(fd, { bigint: true });
-    let named = null;
-    try { if (real(file) === file) named = lstatSync(file, { bigint: true }); } catch { /* gone */ }
-    if (!opened.isFile() || !named || named.dev !== opened.dev || named.ino !== opened.ino) return { why: 'it was changed after it was saved' };
+    try { process.chdir(dir); } catch (e) { return { why: `its folder could not be opened (${e.code})` }; }
+    if (here() !== dir) return { why: 'it was changed after it was saved' };
+    try { fd = openSync(path.basename(file), constants.O_RDONLY | (constants.O_NOFOLLOW || 0)); } catch (e) { return { why: `it could not be opened (${e.code})` }; }
+  } finally {
+    try { process.chdir(back); } catch { /* gone meanwhile */ }
+  }
+  try {
+    if (!sameFile(fd, file)) return { why: 'it was changed after it was saved' };
     const bytes = Buffer.alloc(MAX_IMAGE + 1);
     let size = 0;
     for (let n; size < bytes.length && (n = readSync(fd, bytes, size, bytes.length - size, null)) > 0;) size += n;
     if (size > MAX_IMAGE) return { why: 'it is over 5 MB; open the file to look at it' };
+    if (!sameFile(fd, file)) return { why: 'it was changed after it was saved' };
     const mimeType = mimeOf(bytes);
     return mimeType ? { data: bytes.subarray(0, size), mimeType } : { why: 'it does not hold an image' };
   } finally {
@@ -713,13 +740,19 @@ function toolCall(id, params) {
   if (calls.size >= MAX_CALLS) {
     return { id, result: failure(`${MAX_CALLS} calls are already running or waiting; wait for one to finish. Only one Gemini run happens at a time.`) };
   }
-  const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments : {};
-  // The tools take only the arguments their schemas name: a misspelt one (file for files) must not go unnoticed.
+  // The tools take only the arguments their schemas name, as an object: a misspelt one (file for files), or arguments
+  // sent some other way, must not go unnoticed.
   const known = Object.keys(tool.inputSchema.properties);
+  const takes = known.length ? `It takes ${known.join(', ')}.` : 'It takes none.';
+  const given = params.arguments ?? {};
+  if (typeof given !== 'object' || Array.isArray(given)) {
+    const kind = Array.isArray(given) ? 'a list' : typeof given === 'string' ? 'text' : `a ${typeof given}`;
+    return { id, result: failure(`${tool.name} takes its arguments as an object of names and values, not as ${kind}. ${takes}`) };
+  }
+  const args = given;
   const extra = Object.keys(args).filter((k) => !known.includes(k));
   if (extra.length) {
-    return { id, result: failure(`${tool.name} has no argument ${extra.map((k) => JSON.stringify(k)).join(', ')}. `
-      + `${known.length ? `It takes ${known.join(', ')}.` : 'It takes none.'}`) };
+    return { id, result: failure(`${tool.name} has no argument ${extra.map((k) => JSON.stringify(k)).join(', ')}. ${takes}`) };
   }
   const call = { cancelled: false, stop: null, done: null };
   calls.set(id, call);
