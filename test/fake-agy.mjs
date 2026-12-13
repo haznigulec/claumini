@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Stands in for the Antigravity CLI in the tests. FAKE_AGY_MODE picks what it does; FAKE_AGY_LOG records how it was
-// called (arguments, the real path of its working folder, the files in it, and which key variables it was given).
+// called (arguments, the real path of its working folder, the files in it, and the names of all the variables it was
+// given), and FAKE_AGY_CALLS gets the arguments of every call, one JSON line each.
 // FAKE_AGY_ANSWER (JSON) replaces the structured answer, FAKE_AGY_VERSION the version it reports (default 1.5.30).
 // The envelope has the fields agy documents: status in capitals, conversation_id, usage, ...
 import { spawn } from 'node:child_process';
@@ -12,10 +13,10 @@ const args = process.argv.slice(2);
 const mode = process.env.FAKE_AGY_MODE || 'ok';
 if (process.env.FAKE_AGY_LOG) {
   writeFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({
-    cwd: realpathSync.native(process.cwd()), args, files: readdirSync(process.cwd()),
-    keys: Object.keys(process.env).filter((k) => /^(?:ANTHROPIC_|GEMINI_|GITHUB_TOKEN|OPENAI_|CLAUDE_CODE_OAUTH)/i.test(k)).sort(),
+    cwd: realpathSync.native(process.cwd()), args, files: readdirSync(process.cwd()), keys: Object.keys(process.env).sort(),
   }));
 }
+if (process.env.FAKE_AGY_CALLS) appendFileSync(process.env.FAKE_AGY_CALLS, `${JSON.stringify(args)}\n`);
 const structured = process.env.FAKE_AGY_ANSWER ? JSON.parse(process.env.FAKE_AGY_ANSWER) : { ok: true };
 const envelope = (extra) => JSON.stringify({
   conversation_id: 'conv-123', status: 'SUCCESS', response: 'fine', structured_output: structured, duration_seconds: 3, num_turns: 2,
@@ -28,8 +29,10 @@ const imageBytes = () => (process.env.FAKE_IMAGE_BYTES === 'jpeg'
 const brain = (...parts) => path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', ...parts);
 // A helper process that keeps running (and, unless detached, keeps agy's output open); its process id goes to
 // FAKE_AGY_PIDFILE so the tests can check that it was stopped.
-function helper(seconds) {
-  const child = spawn(process.execPath, ['-e', `setTimeout(() => {}, ${seconds * 1000})`], { stdio: ['ignore', 'inherit', 'inherit'] });
+function helper(seconds, detached = false) {
+  // A detached one runs outside the run folder, so that Windows can still remove that folder.
+  const child = spawn(process.execPath, ['-e', `setTimeout(() => {}, ${seconds * 1000})`],
+    { stdio: ['ignore', 'inherit', 'inherit'], detached, ...(detached ? { cwd: os.tmpdir() } : {}) });
   if (process.env.FAKE_AGY_PIDFILE) writeFileSync(process.env.FAKE_AGY_PIDFILE, String(child.pid));
   return child;
 }
@@ -160,6 +163,12 @@ switch (mode) {
     console.log(envelope());
     process.exit(0);
     break;
+  case 'detached-helper-keeps-output':
+    // The same with a helper that left agy's process group (on Windows: one that outlives agy), so nothing ends it.
+    helper(30, true).unref();
+    console.log(envelope());
+    process.exit(0);
+    break;
   case 'slow': {
     const start = Date.now();
     setTimeout(() => {
@@ -172,6 +181,27 @@ switch (mode) {
     // Never answers and never exits by itself, and has a helper process of its own: both must be stopped.
     helper(600).unref();
     setInterval(() => {}, 1000);
+    break;
+  case 'slow-to-stop': {
+    // Never answers, and takes FAKE_AGY_STOP_MS to stop when asked to; notes when it ran in FAKE_AGY_TIMES. Its process
+    // id goes to FAKE_AGY_PIDFILE once it is ready for the request to stop.
+    const start = Date.now();
+    process.on('SIGTERM', () => setTimeout(() => {
+      appendFileSync(process.env.FAKE_AGY_TIMES, `${JSON.stringify({ start, end: Date.now() })}\n`);
+      process.exit(143);
+    }, Number(process.env.FAKE_AGY_STOP_MS || 1000)));
+    if (process.env.FAKE_AGY_PIDFILE) writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
+    setInterval(() => {}, 1000);
+    break;
+  }
+  case 'timed-out':
+    // How agy said it, or FAKE_AGY_TIMEOUT_TEXT.
+    console.error(process.env.FAKE_AGY_TIMEOUT_TEXT || 'Error: the request timed out');
+    process.exit(1);
+    break;
+  case 'crash-in-timer':
+    // Crashes with a stack trace that mentions timers (Timeout._onTimeout, listOnTimeout), which is not a timeout.
+    setTimeout(() => { throw new Error('something broke'); }, 10);
     break;
   case 'empty':
     console.log(JSON.stringify({ status: 'SUCCESS', response: '', usage: {} }));
@@ -195,8 +225,9 @@ switch (mode) {
     console.log(envelope({ response: `I could not make it. See ${process.env.FAKE_IMAGE_OLD}.` }));
     break;
   case 'image-in-cwd':
+    // FAKE_IMAGE_REPLY=path: replies with the picture's full path, by the folder's real path (no symbolic links).
     writeFileSync('picture.png', imageBytes());
-    console.log(envelope({ response: 'Done.' }));
+    console.log(envelope({ response: process.env.FAKE_IMAGE_REPLY === 'path' ? path.join(realpathSync(process.cwd()), 'picture.png') : 'Done.' }));
     break;
   case 'image-in-brain': {
     // Since agy 1.2.16 a sub-agent saves the picture with the conversation, under ~/.gemini/antigravity-cli/brain/.
@@ -215,12 +246,13 @@ switch (mode) {
   case 'narration-deaf': {
     // A perfect listener: recordings come in (recording, text) pairs, and FAKE_SPOKEN maps a recording's content to
     // the words it really says. Every word that differs from the text is reported. 'narration-deaf' hears nothing wrong.
-    // Like Gemini, it may quote words a little differently: in lower case for the locale in FAKE_QUOTE_LOWER, or with
-    // the apostrophe in FAKE_QUOTE_APOSTROPHE.
+    // Like Gemini, it may quote words a little differently: in lower or upper case for the locale in FAKE_QUOTE_LOWER
+    // or FAKE_QUOTE_UPPER, or with the apostrophe in FAKE_QUOTE_APOSTROPHE.
     const spoken = JSON.parse(process.env.FAKE_SPOKEN);
     const quote = (w) => {
       let q = process.env.FAKE_QUOTE_LOWER ? w.toLocaleLowerCase(process.env.FAKE_QUOTE_LOWER) : w;
-      if (process.env.FAKE_QUOTE_APOSTROPHE) q = q.replace(/['\u2019\u02BC]/g, process.env.FAKE_QUOTE_APOSTROPHE);
+      if (process.env.FAKE_QUOTE_UPPER) q = q.toLocaleUpperCase(process.env.FAKE_QUOTE_UPPER);
+      if (process.env.FAKE_QUOTE_APOSTROPHE) q = q.replace(/['\u2019\u02BB\u02BC]/g, process.env.FAKE_QUOTE_APOSTROPHE);
       return q;
     };
     const names = readdirSync('.').sort();

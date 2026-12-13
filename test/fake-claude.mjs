@@ -4,16 +4,18 @@
 // FAKE_CLAUDE_MODE picks what happens: ok (default), denied, max-turns, no-structured, not-signed-in, limit, no-result,
 // hang (stops politely on SIGINT, and on SIGTERM ends at once with 143 as Claude Code does), hang-hard (ignores
 // SIGINT). FAKE_CLAUDE_ANSWER sets structured_output (JSON); FAKE_CLAUDE_PIDFILE receives its process id.
-// `--version` and `auth status` answer as doctor.mjs expects (FAKE_CLAUDE_EXPIRES sets loginExpiresAt; an API key in
-// the environment, or FAKE_CLAUDE_HELPER=1 for an apiKeyHelper in its settings, makes it report api_key).
+// `--version` and `auth status` answer as Claude Code does (FAKE_CLAUDE_EXPIRES sets loginExpiresAt; an API key in
+// the environment makes it report api_key; FAKE_CLAUDE_HELPER=1, an apiKeyHelper in its settings, api_key_helper, and
+// FAKE_CLAUDE_HELPER=beside-token the same next to an auth token in its settings, which makes it report oauth_token with
+// the helper as the key's source; a provider switch in the environment, or FAKE_CLAUDE_PROVIDER for one in its
+// settings, makes it report third_party).
 import { realpathSync, writeFileSync } from 'node:fs';
+import { isBilled } from './billing.mjs';
 
 const args = process.argv.slice(2);
 const mode = process.env.FAKE_CLAUDE_MODE || 'ok';
 const format = args.includes('--output-format') ? args[args.indexOf('--output-format') + 1] : 'text';
 const TASKS = '1. Fix the cut-off intro (00:12)';
-const BILLED = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
-  'ANTHROPIC_ORGANIZATION_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
 if (process.env.FAKE_CLAUDE_PIDFILE) writeFileSync(process.env.FAKE_CLAUDE_PIDFILE, String(process.pid));
 
 // The commands doctor.mjs uses.
@@ -22,10 +24,16 @@ if (args[0] === '--version') {
   process.exit(0);
 }
 if (args[0] === 'auth' && args[1] === 'status') {
-  const key = process.env.ANTHROPIC_API_KEY ? 'ANTHROPIC_API_KEY' : process.env.FAKE_CLAUDE_HELPER ? 'apiKeyHelper' : null;
+  const helper = process.env.FAKE_CLAUDE_HELPER;
+  const key = process.env.ANTHROPIC_API_KEY ? 'ANTHROPIC_API_KEY' : helper ? 'apiKeyHelper' : null;
+  const method = !helper ? 'api_key' : helper === 'beside-token' ? 'oauth_token' : 'api_key_helper';
+  const switches = Object.keys(process.env).filter((name) => isBilled(name) && name.startsWith('CLAUDE_CODE_USE_'));
+  const provider = process.env.FAKE_CLAUDE_PROVIDER || (switches.length ? switches[0].slice('CLAUDE_CODE_USE_'.length).toLowerCase() : null);
   const expires = process.env.FAKE_CLAUDE_EXPIRES || '2099-01-01T00:00:00.000Z';
-  const info = key ? { loggedIn: true, authMethod: 'api_key', apiKeySource: key, loginExpiresAt: null }
-    : mode !== 'not-signed-in' ? { loggedIn: true, authMethod: 'claude.ai', loginExpiresAt: expires } : { loggedIn: false, authMethod: 'none' };
+  const info = provider ? { loggedIn: true, authMethod: 'third_party', apiProvider: provider, loginExpiresAt: null }
+    : key ? { loggedIn: true, authMethod: method, apiKeySource: key, apiProvider: 'firstParty', loginExpiresAt: null }
+      : mode !== 'not-signed-in' ? { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', loginExpiresAt: expires }
+        : { loggedIn: false, authMethod: 'none' };
   console.log(JSON.stringify(info));
   process.exit(info.loggedIn ? 0 : 1);
 }
@@ -64,7 +72,7 @@ process.stdin.on('end', () => {
     writeFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({
       args, cwd: realpathSync.native(process.cwd()), input,
       apiKey: 'ANTHROPIC_API_KEY' in process.env, authToken: 'ANTHROPIC_AUTH_TOKEN' in process.env,
-      billed: BILLED.filter((name) => name in process.env), bashMaxTimeout: process.env.BASH_MAX_TIMEOUT_MS ?? null,
+      billed: Object.keys(process.env).filter(isBilled).sort(), bashMaxTimeout: process.env.BASH_MAX_TIMEOUT_MS ?? null,
     }));
   }
   if (format === 'stream-json' && !args.includes('--verbose')) {

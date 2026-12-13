@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { BILLED as BILLED_NAMES, billedEnv, NEWER_SWITCH } from './billing.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, '../skills/claumini/scripts/run_claude.mjs');
@@ -43,8 +44,8 @@ function runClaude(args, { input = 'Fix the failing test in src/player.js.', env
 
 const valueOf = (args, flag) => args[args.indexOf(flag) + 1];
 
-// What would make claude -p bill an API key or a cloud account instead of the plan.
-const BILLED = { ANTHROPIC_API_KEY: 'sk-test', ANTHROPIC_AUTH_TOKEN: 'tok-test', ANTHROPIC_PROFILE: 'work', CLAUDE_CODE_USE_BEDROCK: '1' };
+// Everything that would make claude -p bill an API key or a cloud account instead of the plan.
+const BILLED = billedEnv();
 
 test('runs claude unattended in the given folder with the task on standard input', async () => {
   const r = await runClaude(['--cwd', tree, '--allow', 'Read,Edit', '--allow', 'Bash(npm test *)'], { env: { ...BILLED, BASH_MAX_TIMEOUT_MS: '' } });
@@ -66,6 +67,7 @@ test('runs claude unattended in the given folder with the task on standard input
   assert.equal(r.call.authToken, false);
   assert.deepEqual(r.call.billed, [], 'nothing that is billed instead of the plan reaches claude');
   assert.equal(r.call.bashMaxTimeout, '1800000', 'Claude may give a long command up to 30 minutes');
+  assert.match(valueOf(args, '--append-system-prompt'), /timeout on its Bash call \(up to 1800000 ms\)/, 'and is told to ask for it');
   assert.match(r.err, /Running the tests first\./);
   assert.match(r.err, /-> Bash: npm test/);
 });
@@ -106,12 +108,10 @@ test('keeps the API key only when asked', async () => {
   const r = await runClaude(['--cwd', tree, '--use-api-key', '--quiet'], { env: { ...BILLED, BASH_MAX_TIMEOUT_MS: '60000' } });
   assert.equal(r.code, 0, r.err);
   assert.equal(r.call.apiKey, true);
-  assert.deepEqual(r.call.billed, Object.keys(BILLED).sort((a, b) => BILLED_ORDER.indexOf(a) - BILLED_ORDER.indexOf(b)));
+  assert.deepEqual(r.call.billed, [...BILLED_NAMES, NEWER_SWITCH].sort(), 'all of them are kept');
   assert.equal(r.json.api_key_source, 'ANTHROPIC_API_KEY');
   assert.equal(r.call.bashMaxTimeout, '60000', 'a limit the user set is kept');
 });
-const BILLED_ORDER = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
-  'ANTHROPIC_ORGANIZATION_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
 
 test('lists the calls that were refused', async () => {
   const r = await runClaude(['--cwd', tree, '--quiet'], { env: { FAKE_CLAUDE_MODE: 'denied' } });
@@ -168,16 +168,20 @@ test('asks a run to stop at the time limit, and stops it if it does not listen',
   assert.equal(stubborn.json, null);
 });
 
-test('stops claude when it is stopped itself', { skip: process.platform === 'win32' && 'Windows has no SIGTERM to catch' }, async () => {
+test('stops claude when it is stopped itself', { skip: process.platform === 'win32' && 'Windows has no SIGTERM to catch', timeout: 30000 }, async () => {
   const pidFile = path.join(work, 'claude.pid');
   rmSync(pidFile, { force: true });
+  let signalled = 0;
   const r = await runClaude(['--cwd', tree, '--minutes', '5', '--quiet'], {
     env: { FAKE_CLAUDE_MODE: 'hang', FAKE_CLAUDE_PIDFILE: pidFile },
     started: async (child) => {
       for (let i = 0; i < 100 && !existsSync(pidFile); i++) await sleep(50);
       child.kill('SIGTERM');
+      signalled = Date.now();
     },
   });
+  // Well before the 10-second fallback, and nowhere near the run's own 5-minute limit.
+  assert.ok(Date.now() - signalled < 5000, `stopped ${Date.now() - signalled} ms after the signal`);
   assert.equal(r.code, 143, r.err);
   assert.match(r.err, /stopped by SIGTERM/);
   const pid = Number(readFileSync(pidFile, 'utf8'));

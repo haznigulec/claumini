@@ -10,7 +10,8 @@
 //   --schema <path|name>   a JSON Schema the answer must follow (its root must be an object); the answer is then an object.
 //                          A name such as narration-check finds the schema bundled in ../schemas from any folder.
 //   --model <id>           a Gemini model from `agy models` (default: the CLAUMINI_MODEL variable, else agy's own default)
-//   --timeout <minutes>    stop waiting after this long (default 20, or 10 with --image)
+//   --timeout <minutes>    the most the whole call may take, waiting for another run included (default 20, or 10 with
+//                          --image); agy itself gets what is left, at least half of it
 //   --keep-names           show Gemini the original file names (made safe) instead of file1, file2, ...
 //   --image <path>         generate one image and save it here
 //   -h, --help             print this help
@@ -18,13 +19,17 @@
 // Every run copies the files into a fresh temporary folder as file1.<ext>, file2.<ext>, ... in the order given, and
 // runs agy there. So names with spaces work, files may come from different folders, a file name cannot hint at the
 // answer, and agy is pointed only at the copies. The request starts with the file references and says which name is
-// in which position. Only one agy run happens at a time: a second one waits for the first to finish. agy gets your
-// environment without the keys other tools use (ANTHROPIC_*, OPENAI_API_KEY, GitHub and AWS tokens).
+// in which position. Only one agy run happens at a time: a second one waits for the first to finish, for at most half
+// of its time limit (then it gives up with exit code 5, before spending any quota). agy gets your environment without
+// the keys other tools use: ANTHROPIC_*, Claude Code's tokens and secrets, MCP_CLIENT_SECRET, OPENAI_API_KEY, and the
+// GitHub, npm and AWS tokens (GITHUB_TOKEN, GH_TOKEN, GH_ENTERPRISE_TOKEN, GITHUB_ENTERPRISE_TOKEN, NPM_TOKEN,
+// NODE_AUTH_TOKEN, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, AWS_BEARER_TOKEN_*).
 //
 // Prints one JSON line on stdout:
 //   {"answer": <text, or an object with --schema>, "files": {"file1.wav": "<original path>", ...}, "tokens": <n>}
-//   {"image": "<saved path>", "source": "<where agy saved it>"}   with --image. An existing file is never replaced:
-//   the image then gets -2, -3, ... in its name. "note" says when the name or the extension had to change.
+//   {"image": "<saved path>", "source": "<agy's own copy>"}   with --image ("source" only when agy kept a copy outside
+//   the run folder). An existing file is never replaced: the image then gets -2, -3, ... in its name. "note" says when
+//   the name or the extension had to change (agy's images are JPEGs, so hero.png becomes hero.jpg).
 // "denied" is added when agy refused some of Gemini's actions on its own (its permission settings decide that).
 // Exit codes: 0 ok, 1 other failure, 2 bad arguments, 3 agy missing or not signed in, 4 quota or rate limit,
 // 5 timed out, 6 Google suspended the account's Antigravity access (stop every run; only the user can appeal).
@@ -34,8 +39,9 @@
 import { spawn } from 'node:child_process';
 import {
   closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
-  readSync, rmSync, statSync, writeFileSync,
+  readSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync,
 } from 'node:fs';
+import { copyFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,7 +60,12 @@ const AUDIO = /\.(wav|mp3|m4a|aac|flac|ogg|opus)$/i;
 // 32,000 characters for the whole command line.
 const MAX_PROMPT = process.platform === 'win32' ? 30000 : 120000;
 // Keys that agy never needs and that Gemini should never be able to see.
-const PRIVATE_ENV = /^(?:ANTHROPIC_\w*|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN)$/i;
+// (CLAUDE_CONFIG_DIR and the like stay: they hold no secret.)
+const PRIVATE_ENV = new RegExp(`^(?:${[
+  'ANTHROPIC_\\w*', 'CLAUDE_\\w*(?:TOKEN|SECRET|PASSPHRASE|PASSWORD)\\w*', 'MCP_CLIENT_SECRET', 'OPENAI_API_KEY',
+  'GITHUB_TOKEN', 'GH_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'NPM_TOKEN', 'NODE_AUTH_TOKEN',
+  'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_BEARER_TOKEN_\\w+',
+].join('|')})$`, 'i');
 
 class Stop extends Error {
   constructor(code, message) { super(message); this.code = code; }
@@ -93,11 +104,32 @@ const active = { child: null, cleanups: [] };
 function cleanUp() {
   for (const f of active.cleanups.splice(0).reverse()) f();
 }
+// The lock is let go only once agy has stopped, or the next run's agy could start beside it. agy gets 5 seconds to
+// stop; a second signal ends it at once. A copy that comes within a second of the first is not a second one: a
+// terminal's Ctrl+C reaches this script and the script that started it, which passes the signal on as well.
+let stopping = 0;
 for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
   process.on(signal, () => {
-    if (active.child) killTree(active.child, 'SIGTERM');
-    cleanUp();
-    process.exit(code);
+    if (stopping && performance.now() - stopping < 1000) return;
+    const child = active.child;
+    const finish = () => { cleanUp(); process.exit(code); };
+    const running = child && child.exitCode === null && child.signalCode === null;
+    if (!running || stopping) {
+      if (running) killTree(child, 'SIGKILL');
+      // agy has exited, but something it started may still be running (on macOS and Linux, in agy's process group).
+      else if (child && process.platform !== 'win32') { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* nothing left */ } }
+      finish();
+      return;
+    }
+    stopping = performance.now();
+    const hard = setTimeout(() => { killTree(child, 'SIGKILL'); finish(); }, 5000);
+    child.once('exit', () => {
+      clearTimeout(hard);
+      // What agy started is in its process group (macOS and Linux): end that too.
+      if (process.platform !== 'win32') { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* nothing left */ } }
+      finish();
+    });
+    killTree(child, 'SIGTERM');
   });
 }
 
@@ -129,7 +161,7 @@ function agySettings() {
 // Run agy and collect what it prints. The prompt travels as an argument, so no shell is involved. agy gets no standard
 // input and, on macOS and Linux, a session of its own without a terminal: a run that is not signed in then fails at
 // once instead of waiting for a sign-in code on the terminal.
-function runAgy(args, cwd, minutes) {
+function runAgy(args, cwd, minutes, onStart = () => {}) {
   const viaNode = /\.[cm]?js$/i.test(AGY);
   return new Promise((resolve) => {
     let child;
@@ -143,6 +175,7 @@ function runAgy(args, cwd, minutes) {
       return;
     }
     active.child = child;
+    if (child.pid) onStart(child.pid);
     const ms = minutes * 60000;
     let out = '', err = '', timedOut = false, settled = false, scanned = 0, answered = false, lingered = false;
     const timers = [];
@@ -241,7 +274,7 @@ function diagnose(r, env, minutes) {
     if (/^(?:E2BIG|ENAMETOOLONG)$/.test(r.spawnError.code)) return [EXIT.usage, TOO_LONG];
     return [EXIT.failed, `could not start agy: ${r.spawnError.message}`];
   }
-  if (r.timedOut) return [EXIT.timeout, `agy did not finish within ${minutes} minutes and was stopped. Send fewer or shorter files, or raise --timeout.`];
+  if (r.timedOut) return [EXIT.timeout, `agy did not finish within ${inMinutes(minutes * 60000)} and was stopped. Send fewer or shorter files, or raise --timeout.`];
   if (succeeded(r, env)) return null;
   const api = agyError(r.err);
   const envError = env && env.error ? (typeof env.error === 'string' ? env.error : JSON.stringify(env.error)) : '';
@@ -266,7 +299,7 @@ function diagnose(r, env, minutes) {
   }
   if ((env && env.finished_reason === 'print_timeout') || /print timeout after/i.test(r.err)) {
     const partial = env && env.response ? `\nPartial answer: ${String(env.response).slice(0, 300)}` : '';
-    return [EXIT.timeout, `agy stopped at its ${minutes}-minute limit before finishing. Send fewer or shorter files, or raise --timeout.${partial}`];
+    return [EXIT.timeout, `agy stopped at its limit of ${inMinutes(minutes * 60000)} before finishing. Send fewer or shorter files, or raise --timeout.${partial}`];
   }
   if (/invalid model|available models/i.test(said)) {
     // The list may be on the same line or on the indented lines that follow.
@@ -277,7 +310,9 @@ function diagnose(r, env, minutes) {
   if (api && String(api.status) === 'NOT_FOUND' && env && !env.num_turns) {
     return [EXIT.failed, `agy failed on its first turn (NOT_FOUND), a known hiccup: the same request usually works when run once more.\n${tail}`];
   }
-  if (/timed? ?out|deadline exceeded/i.test(said)) return [EXIT.timeout, `agy timed out.\n${tail}`];
+  // Words only, not names in a program's stack trace such as setTimeout or Timeout._onTimeout ("timed out." at the end
+  // of a sentence is a word). Client.Timeout is how Go's web client reports one.
+  if (/(?<![\w.-])time(?:d ?|-)?out(?![\w(]|\.\w)|Client\.Timeout|deadline exceeded|ETIMEDOUT/i.test(said)) return [EXIT.timeout, `agy timed out.\n${tail}`];
   if (!env) {
     const again = r.code === 0 ? ' This happens now and then; the same request usually works when run once more.' : '';
     return [EXIT.failed, `agy printed no JSON answer (exit code ${r.code}).${again}\n${tail}`];
@@ -306,60 +341,151 @@ function base() {
   return BASE;
 }
 
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
+// A run folder is named after the process that made it. A run that was killed outright cannot remove its own folder,
+// so the next run removes the folders whose process is gone. It runs only once it holds the lock, so any agy started
+// from such a folder has finished, or was given up on as hung (removing the folder does not disturb it).
 function newRunFolder() {
-  const dir = mkdtempSync(path.join(base(), 'run-'));
+  const root = base();
+  for (const name of readdirSync(root)) {
+    const owner = Number((/^run-(\d+)-/.exec(name) || [])[1]);
+    if (owner && owner !== process.pid && !alive(owner)) removeFolder(path.join(root, name));
+  }
+  const dir = mkdtempSync(path.join(root, `run-${process.pid}-`));
   active.cleanups.push(() => removeFolder(dir));
   return dir;
 }
-
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const inMinutes = (ms) => (ms >= 60000 ? `${Math.round(ms / 6000) / 10} minutes` : `${Math.round(ms / 1000)} seconds`);
 
 // One agy run at a time: parallel runs have signed people out and hung, and they use up the shared quota faster.
-// A run waits here (at most its own time limit) while another one holds the lock file. The lock says until when its
-// run can last at most, so a lock left by a run that was killed outright (its process id possibly reused since) does
-// not block anyone for long.
+// A run waits here, for at most half of its time limit, while another one holds the lock file. The holder touches the
+// file every few seconds, and notes agy's process id in it once agy runs (on macOS and Linux agy would outlive a holder
+// that was killed outright). A lock counts as left behind when both are gone; when the file has not been touched for
+// minutes although its holder seems alive (its process id reused by another program, or a run that hangs); or, while
+// that agy still runs, once the file has not been touched for longer than its whole run could take (that agy hangs, or
+// its process group id was reused). The file's time says how long it has gone untouched, but only once this process
+// has also watched it stay unchanged for half a minute (seconds, in the tests): a holder that slept with the computer
+// touches it again within seconds of waking, so it is never taken for one that is gone.
+const STALL = Number(process.env.CLAUMINI_TEST_LOCK_STALL_MS) || 120000; // the tests shorten it
+const HEARTBEAT = Math.min(5000, STALL / 4);
+
+// The lock file as it is now: what it says, when it was last touched, and a signature that changes whenever it is
+// touched or rewritten.
+function readLock(lock) {
+  let text, st;
+  try { text = readFileSync(lock, 'utf8'); st = statSync(lock); } catch (e) {
+    return e.code === 'ENOENT' ? null : { holder: null, mtime: Date.now(), sig: `unreadable ${e.code}` };
+  }
+  let holder = null;
+  try { holder = JSON.parse(text); } catch { /* just being written, or broken */ }
+  return { holder: holder && Number.isInteger(holder.pid) ? holder : null, mtime: st.mtimeMs, sig: `${st.mtimeMs} ${text}` };
+}
+
+// quiet: how long this process has seen the lock unchanged.
+function leftBehind({ holder, mtime }, quiet) {
+  if (!holder) return quiet > Math.min(10000, STALL);
+  const untouched = (ms) => Date.now() - mtime > ms && quiet > Math.min(ms, 6 * HEARTBEAT);
+  const agy = Number.isInteger(holder.agy) && holder.agy > 0 && alive(process.platform === 'win32' ? holder.agy : -holder.agy);
+  if (agy) return untouched(Math.max(STALL, Number(holder.most) || 0));
+  return !alive(holder.pid) || untouched(STALL);
+}
+
+// Remove a lock that was left behind, but only while it is the very same file: another waiter may have replaced it in
+// the meantime. One waiter at a time does this, under a guard folder (making a folder either succeeds or fails, at once).
+function removeLeftLock(lock, sig) {
+  const guard = `${lock}.takeover`;
+  try { mkdirSync(guard); } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+    // A waiter that was killed right here leaves its guard behind.
+    try { if (Date.now() - statSync(guard).mtimeMs > 30000) rmSync(guard, { recursive: true, force: true }); } catch { /* gone */ }
+    return false;
+  }
+  try {
+    const now = readLock(lock);
+    if (now && now.sig === sig) rmSync(lock, { force: true });
+    return true;
+  } finally {
+    rmSync(guard, { recursive: true, force: true });
+  }
+}
+
+// Hold the lock until this run is over. Returns the minutes left for agy, and a function that notes agy's process id.
+function holdLock(lock, leftMs) {
+  const mine = () => { try { return JSON.parse(readFileSync(lock, 'utf8')).pid === process.pid; } catch { return false; } };
+  const beat = setInterval(() => {
+    if (mine()) { try { const t = new Date(); utimesSync(lock, t, t); } catch { /* gone */ } }
+  }, HEARTBEAT);
+  beat.unref();
+  active.cleanups.push(() => {
+    clearInterval(beat);
+    if (mine()) rmSync(lock, { force: true });
+  });
+  return {
+    minutes: leftMs / 60000,
+    agyStarted(pid) {
+      if (process.platform === 'win32') return; // there agy ends together with this script
+      try {
+        const holder = JSON.parse(readFileSync(lock, 'utf8'));
+        if (holder.pid !== process.pid) return;
+        const next = `${lock}.${process.pid}`;
+        writeFileSync(next, JSON.stringify({ ...holder, agy: pid }));
+        renameSync(next, lock); // replaces the file in one step: a waiter never reads half of it
+      } catch { /* keep the lock as it is */ }
+    },
+  };
+}
+
 async function takeTurn(minutes) {
   const lock = path.join(base(), 'agy.lock');
   const ms = minutes * 60000;
-  const until = Date.now() + ms;
-  let told = false;
+  const start = performance.now();
+  // The longest this run can hold the lock: its time limit, the grace runAgy gives agy, and a minute for copying.
+  const most = ms + Math.min(60000, Math.max(2000, ms)) + 5000 + 60000;
+  const giveUp = start + ms / 2;
+  let told = false, seen = null, last = start, refused = 0;
   for (;;) {
     try {
-      // The longest this run can hold the lock: its time limit, the grace runAgy gives agy, and a minute for copying.
-      const most = ms + Math.min(60000, Math.max(2000, ms)) + 5000 + 60000;
-      writeFileSync(lock, JSON.stringify({ pid: process.pid, since: Date.now(), until: Date.now() + most }), { flag: 'wx' });
-      active.cleanups.push(() => {
-        try { if (JSON.parse(readFileSync(lock, 'utf8')).pid === process.pid) rmSync(lock, { force: true }); } catch { /* gone */ }
-      });
-      return;
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, since: Date.now(), most }), { flag: 'wx' });
+      return holdLock(lock, Math.max(ms / 2, ms - (performance.now() - start)));
     } catch (e) {
-      if (e.code === 'EACCES' || e.code === 'EPERM') stop(EXIT.failed, `cannot write the lock file ${lock} (${e.code}). Set CLAUMINI_TMP to a folder of your own.`);
+      if (e.code === 'EACCES' || e.code === 'EPERM') {
+        // Windows refuses for a moment while the lock file is still being deleted by the run before.
+        if (++refused > 20) stop(EXIT.failed, `cannot write the lock file ${lock} (${e.code}). Set CLAUMINI_TMP to a folder of your own.`);
+        await sleep(100);
+        continue;
+      }
       if (e.code !== 'EEXIST') throw e;
     }
-    let holder = null, age;
-    try { holder = JSON.parse(readFileSync(lock, 'utf8')); } catch { /* just being written, or broken */ }
-    try { age = Date.now() - statSync(lock).mtimeMs; } catch { continue; } // released in the meantime
-    const expired = holder && Number.isFinite(holder.until) ? Date.now() > holder.until : age > 12 * 3600000;
-    const stale = holder ? !alive(holder.pid) || expired : age > 10000;
-    if (stale) { rmSync(lock, { force: true }); continue; }
-    const who = holder ? `process ${holder.pid}` : 'another process';
-    if (Date.now() > until) {
-      stop(EXIT.timeout, `another Gemini run (${who}) was still going after ${minutes} minutes; try again later. `
-        + `If no other run is going, delete the lock file ${lock}.`);
+    const now = performance.now();
+    const current = readLock(lock);
+    if (!current) continue; // released in the meantime
+    // After a long gap between two looks (this process was asleep, or starved), what it saw before tells nothing.
+    if (!seen || seen.sig !== current.sig || now - last > 5000) seen = { sig: current.sig, at: now };
+    last = now;
+    if (leftBehind(current, now - seen.at)) {
+      if (!removeLeftLock(lock, current.sig)) await sleep(100);
+      continue;
+    }
+    const who = current.holder ? `process ${current.holder.pid}` : 'another process';
+    if (now >= giveUp) {
+      stop(EXIT.timeout, `another Gemini run (${who}) was still going after ${inMinutes(ms / 2)}, half of this run's time limit, `
+        + `so this run stopped before spending any quota; try again later. If no other run is going, delete the lock file ${lock}.`);
     }
     if (!told) { process.stderr.write(`waiting for another Gemini run to finish (${who}; lock file ${lock})\n`); told = true; }
-    await sleep(500);
+    await sleep(Math.max(1, Math.min(500, giveUp - now)));
   }
 }
 
 const safeName = (stem) => stem.normalize('NFC').replace(/[^\p{L}\p{N}._-]+/gu, '_').replace(/^[._]+|[._]+$/g, '') || 'file';
 
-// Copy the inputs into the run folder (a cheap copy-on-write clone where the file system supports it).
+// Copy the inputs into the run folder (a cheap copy-on-write clone where the file system supports it). The copy does
+// not block this script, so a stop signal is handled at once and the lock stays fresh, however big the files.
 // Returns [name, original path] pairs in the order given.
-function stage(files, dir, keepNames) {
+async function stage(files, dir, keepNames) {
   const staged = [];
   const taken = new Set();
-  files.forEach((src, i) => {
+  for (const [i, src] of files.entries()) {
     const ext = path.extname(src).toLowerCase().replace(/[^.a-z0-9]/g, '');
     const stem = keepNames ? safeName(path.basename(src, path.extname(src))) : `file${i + 1}`;
     // A name that is only digits would come first in the "files" map, whatever its place; keep the order given.
@@ -367,9 +493,9 @@ function stage(files, dir, keepNames) {
     let name = `${safe}${ext}`;
     for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${safe}-${n}${ext}`;
     taken.add(name.toLowerCase());
-    copyFileSync(src, path.join(dir, name), constants.COPYFILE_FICLONE);
+    await copyFile(src, path.join(dir, name), constants.COPYFILE_FICLONE);
     staged.push([name, src]);
-  });
+  }
   return staged;
 }
 
@@ -549,14 +675,14 @@ async function generateImage(values, prompt, model, minutes) {
   const request = `Generate one image: ${prompt}\nDo not run shell commands. When done, reply with the full path of the image file only.`;
   checkLength(request);
   checkSetup(model);
-  await takeTurn(minutes);
+  const turn = await takeTurn(minutes);
   const dir = newRunFolder();
   const started = Date.now() - 2000; // some file systems keep times to the second
-  const args = ['-p', request, '--output-format', 'json', '--mode', 'accept-edits', '--sandbox', '--print-timeout', timeLimit(minutes)];
+  const args = ['-p', request, '--output-format', 'json', '--mode', 'accept-edits', '--sandbox', '--print-timeout', timeLimit(turn.minutes)];
   if (model) args.push('--model', model);
-  const r = await runAgy(args, dir, minutes);
+  const r = await runAgy(args, dir, turn.minutes, turn.agyStarted);
   const env = parseEnvelope(r.out);
-  const problem = diagnose(r, env, minutes);
+  const problem = diagnose(r, env, turn.minutes);
   if (problem) stop(...problem);
   const reply = String(env.response ?? '');
   let found = findImage(reply, dir, started);
@@ -587,7 +713,12 @@ async function generateImage(values, prompt, model, minutes) {
   }
   mkdirSync(path.dirname(target), { recursive: true });
   copyFileSync(found, target, constants.COPYFILE_EXCL);
-  write({ image: target, source: found, ...(notes.length ? { note: notes.join(' ') } : {}) });
+  // A picture agy saved in the run folder goes away with that folder, so only a copy kept elsewhere is named. Compare
+  // real paths: agy may name the folder without the symbolic links on the way to it (macOS's /tmp is one).
+  const real = (p) => { try { return realpathSync.native(p); } catch { return path.resolve(p); } }; // also long names on Windows
+  const rel = path.relative(real(dir), real(found));
+  const kept = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  write({ image: target, ...(kept ? { source: found } : {}), ...(notes.length ? { note: notes.join(' ') } : {}) });
 }
 
 async function askAboutFiles(values, prompt, model, files, minutes) {
@@ -595,9 +726,9 @@ async function askAboutFiles(values, prompt, model, files, minutes) {
   const schema = values.schema != null ? findSchema(values.schema) : null;
   if (schema) checkSchema(schema);
   checkSetup(model);
-  await takeTurn(minutes);
+  const turn = await takeTurn(minutes);
   const dir = newRunFolder();
-  const staged = stage(files, dir, values['keep-names']);
+  const staged = await stage(files, dir, values['keep-names']);
   const names = staged.map(([name]) => name);
   // File references first: with the request first, agy sometimes ends its turn without opening the files. A request
   // must never start with "/", which agy would run as a command.
@@ -608,12 +739,12 @@ async function askAboutFiles(values, prompt, model, files, minutes) {
     + `${schema ? 'Before you give the structured answer, go through each file in writing: what you found, and where. ' : ''}`
     + 'Do not run shell commands and do not create or change files. If you are not sure about something, say so instead of guessing.';
   checkLength(request);
-  const args = ['-p', request, '--output-format', 'json', '--mode', 'plan', '--sandbox', '--print-timeout', timeLimit(minutes)];
+  const args = ['-p', request, '--output-format', 'json', '--mode', 'plan', '--sandbox', '--print-timeout', timeLimit(turn.minutes)];
   if (schema) args.push('--json-schema', schema);
   if (model) args.push('--model', model);
-  const r = await runAgy(args, dir, minutes);
+  const r = await runAgy(args, dir, turn.minutes, turn.agyStarted);
   const env = parseEnvelope(r.out);
-  const problem = diagnose(r, env, minutes);
+  const problem = diagnose(r, env, turn.minutes);
   if (problem) stop(...problem);
   const denied = Array.isArray(env.denied_actions) ? env.denied_actions : [];
   const answer = schema ? env.structured_output : env.response;

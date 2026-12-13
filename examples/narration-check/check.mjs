@@ -10,6 +10,9 @@
 // --control        a recording whose exact words you know, and --control-text with those words. Every run changes one
 //                  word of that text and sends the pair along in a random position. If Gemini does not report the
 //                  changed word, it was not listening closely: exit code 7, and the batch should be asked again.
+//                  The changed word has four or more letters; in Chinese, Japanese, Thai and other languages written
+//                  without spaces, two or more, as the system's word list splits the text (in Japanese, a word with
+//                  kanji or katakana; a text in hiragana alone has a whole phrase changed instead).
 // --confirm        a second render of the same text, made independently: with another seed, or another run of an
 //                  engine that has none. (With the same seed, the engine repeats its own glitch, and the repeat proves
 //                  nothing.) Both takes are checked; a finding of the first take is "confirmed" when the second take
@@ -42,21 +45,61 @@ class Stop extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
 
+// The ways an apostrophe is written or typed: ' ‘ ’, the letters ʻ ʼ ʽ (Uzbek and Hawaiian ʻ, Ukrainian ʼ), ` ´ ′.
+const APOSTROPHE = "'\u2018\u2019\u02BB\u02BC\u02BD\u0060\u00B4\u2032";
+
 // Compare words loosely: ignore case, accents and the kind of apostrophe. Turkish dotless "ı" counts as "i", since
-// "Işık".toLowerCase() is "işık", not "ışık".
-const fold = (s) => String(s ?? '').replace(/[\u2018\u2019\u02BC\u0060\u00B4\u2032]/g, "'").normalize('NFKD')
+// "Işık".toLowerCase() is "işık", not "ışık", and "ß" as "ss", since "Straße" in capitals is "STRASSE".
+const fold = (s) => String(s ?? '').replace(new RegExp(`[${APOSTROPHE}]`, 'gu'), "'").normalize('NFKD')
   .replace(/\p{M}/gu, '').toLowerCase().replace(/\u0131/g, 'i').replace(/\u00DF/g, 'ss');
 
 // Whole words: letters with their combining marks (Hindi vowel signs, accents written as separate marks), and parts
-// joined by an apostrophe (don't, Ankara'ya, пʼять). Only the letters count towards a word's length.
-const WORDS = /(?:\p{L}\p{M}*)+(?:['\u2019\u02BC](?:\p{L}\p{M}*)+)*/gu;
-const letters = (w) => [...w.replace(/[\p{M}'\u2019\u02BC]/gu, '')].length;
+// joined by an apostrophe (don't, Ankara'ya, пʼять, Oʻzbek). Only the letters count towards a word's length.
+const WORDS = new RegExp(`(?:\\p{L}\\p{M}*)+(?:[${APOSTROPHE}](?:\\p{L}\\p{M}*)+)*`, 'gu');
+const letters = (w) => [...w.replace(new RegExp(`[\\p{M}${APOSTROPHE}]`, 'gu'), '')].length;
+// A word glued to digits ("Windows" in "Windows11") is not one Gemini would quote on its own.
+const DIGIT = /^\p{N}$/u;
+const nextToDigit = (text, w) => DIGIT.test([...text.slice(Math.max(0, w.index - 2), w.index)].pop() || '')
+  || DIGIT.test([...text.slice(w.index + w[0].length, w.index + w[0].length + 2)][0] || '');
 
-// Change one word of the control text to another word from the same text, away from the edges.
+// Scripts written without spaces between words. A run of their letters is split into words by the system's own word
+// list (Intl.Segmenter), and a word of two letters counts there. Japanese words in hiragana alone are mostly grammar
+// (particles, endings), which a listener may well not quote: they are left alone. The long-vowel mark ー (and its
+// half-width form), which ends many katakana words, belongs to no script of its own and is listed apart.
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u30FC\uFF70\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+const KANA_ONLY = /^[\p{Script=Hiragana}\u30FC]+$/u;
+let segmenter; // made when first needed; a Node built without Intl keeps such a run whole
+const segments = (text) => {
+  segmenter ??= typeof Intl === 'object' && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: 'word' }) : null;
+  return segmenter ? [...segmenter.segment(text)] : [{ segment: text, index: 0, isWordLike: true }];
+};
+
+// The words a planted mistake may change, each like a match of WORDS: [word] with its index in the text.
+function plantable(text) {
+  const words = [];
+  for (const m of text.matchAll(WORDS)) {
+    if (!UNSPACED.test(m[0])) {
+      if (letters(m[0]) >= 4 && !nextToDigit(text, m)) words.push(m);
+      continue;
+    }
+    for (const s of segments(m[0])) {
+      const w = Object.assign([s.segment], { index: m.index + s.index });
+      const enough = UNSPACED.test(s.segment) ? letters(s.segment) >= 2 && !KANA_ONLY.test(s.segment) : letters(s.segment) >= 4;
+      if (s.isWordLike && enough && !nextToDigit(text, w)) words.push(w);
+    }
+  }
+  return words;
+}
+
+// Change one word of the control text to another word from the same text, away from the edges. When the word list
+// leaves fewer than two (a text in hiragana alone), a whole run of letters is changed instead, as in a spaced language.
 function plantMistake(text) {
-  const words = [...text.matchAll(WORDS)].filter((w) => letters(w[0]) >= 4);
-  if (new Set(words.map((w) => fold(w[0]))).size < 2) {
-    throw new Stop(2, 'the control text needs at least two different words of four or more letters');
+  const different = (words) => new Set(words.map((w) => fold(w[0]))).size;
+  let words = plantable(text);
+  if (different(words) < 2) words = [...text.matchAll(WORDS)].filter((w) => letters(w[0]) >= 4 && !nextToDigit(text, w));
+  if (different(words) < 2) {
+    throw new Stop(2, 'the control text needs at least two different words of four or more letters (in languages written '
+      + 'without spaces, such as Chinese, Japanese and Thai, two or more letters, with kanji or katakana in Japanese)');
   }
   const from = Math.floor(words.length / 4);
   const to = Math.max(from + 1, Math.ceil((words.length * 3) / 4));
@@ -112,10 +155,11 @@ function ask(files, prompt, opts) {
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
     child.on('error', (e) => { running.child = null; resolve({ code: 1, out, err: e.message }); });
-    // A signal leaves no exit code; that is a failure too, not a success.
+    // A signal leaves no exit code; that is a failure too, not a success. Say how it ended, after any warnings.
     child.on('close', (code, signal) => {
       running.child = null;
-      resolve({ code: code ?? 1, out, err: err || (signal ? `ask_gemini.mjs was stopped by ${signal}` : '') });
+      const how = signal ? `ask_gemini.mjs was stopped by ${signal}` : `ask_gemini.mjs exited with code ${code}`;
+      resolve({ code: code ?? 1, out, err: code === 0 ? err : [err.trim(), how].filter(Boolean).join('\n') });
     });
   });
 }
@@ -150,7 +194,13 @@ async function checkTake(recording, opts) {
     if (planted) {
       const found = byRole.control && Array.isArray(byRole.control.findings) ? byRole.control.findings : [];
       // A finding catches the planted mistake when it names either word as a whole word ("heavy", not "heavyweight").
-      const word = (w) => new RegExp(`(?<![\\p{L}\\p{N}])${fold(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'u');
+      // Without spaces there is no telling where a quoted word ends, so there the word anywhere in a quote counts, and
+      // their letters do not join a neighbouring word in another script ("Python" in 用Python写).
+      const near = `(?!${UNSPACED.source})[\\p{L}\\p{N}]`;
+      const word = (w) => {
+        const exact = fold(w).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(UNSPACED.test(w) ? exact : `(?<!${near})${exact}(?!${near})`, 'u');
+      };
       const spoken = word(planted.spoken), written = word(planted.written);
       const isPlanted = (f) => { const t = fold(`${f.heard} ${f.expected} ${f.note || ''}`); return spoken.test(t) || written.test(t); };
       take.control = {
@@ -173,7 +223,7 @@ function sameFinding(a, b) {
   const x = fold(a.expected).trim(), y = fold(b.expected).trim();
   if (x && y) {
     const [short, long] = x.length <= y.length ? [x, y] : [y, x];
-    return short === long || (short.length >= 4 && long.includes(short));
+    return short === long || (short.length >= (UNSPACED.test(short) ? 2 : 4) && long.includes(short));
   }
   return a.category === b.category && Math.abs(seconds(a.time) - seconds(b.time)) <= 3;
 }

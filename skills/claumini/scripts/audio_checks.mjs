@@ -63,9 +63,10 @@ const num = (text, re) => { const m = text.match(re); return m ? Number(m[1]) : 
 const round = (x, digits = 2) => (x == null ? null : Math.round(x * 10 ** digits) / 10 ** digits);
 
 async function measure(file, opts) {
-  // One pass: silencedetect, volumedetect, astats and ebur128 all pass the audio through and report on stderr.
+  // One pass: silencedetect, volumedetect, astats and ebur128 all pass the audio through and report on stderr. Times
+  // count from the audio's first sample (asetpts), also in a video whose sound starts after its picture.
   const r = await ffmpeg(['-hide_banner', '-nostats', '-i', file, '-vn',
-    '-af', `silencedetect=noise=${opts.silenceDb}dB:d=0.3,volumedetect,astats,ebur128=peak=true`, '-f', 'null', '-']);
+    '-af', `asetpts=PTS-STARTPTS,silencedetect=noise=${opts.silenceDb}dB:d=0.3,volumedetect,astats,ebur128=peak=true`, '-f', 'null', '-']);
   if (r.missing) throw new Stop(3, 'ffmpeg was not found. Install it (https://ffmpeg.org) or set FFMPEG to its path.');
   if (r.code !== 0) throw new Stop(1, `ffmpeg could not read ${file}:\n${r.err.trim().slice(-600)}`);
   const overall = r.err.slice(r.err.lastIndexOf('] Overall'));
@@ -97,7 +98,7 @@ async function measure(file, opts) {
   const summary = r.err.slice(r.err.lastIndexOf('Summary:'));
   // The level of the first and last 50 ms, on the decoded audio. Speech there means the take may be cut off.
   const edge = async (filter) => {
-    const e = await ffmpeg(['-hide_banner', '-nostats', '-i', file, '-vn', '-af', `${filter},astats`, '-f', 'null', '-']);
+    const e = await ffmpeg(['-hide_banner', '-nostats', '-i', file, '-vn', '-af', `asetpts=PTS-STARTPTS,${filter},astats`, '-f', 'null', '-']);
     return num(e.err.slice(e.err.lastIndexOf('] Overall')), /RMS level dB:\s*(-?[\d.]+)/) ?? -120; // "-inf" is digital silence
   };
   return {

@@ -31,8 +31,12 @@ const SPOKEN = {
   'AUDIO-control': CONTROL_TEXT,
 };
 
+// A home folder of its own, so the developer's agy settings (a saved model, toolPermission) change nothing here.
+const home = path.join(work, 'home');
+mkdirSync(home);
 const checkEnv = (mode, env) => ({
-  ...process.env, AGY: path.join(HERE, 'fake-agy.mjs'), FAKE_AGY_MODE: mode, FAKE_SPOKEN: JSON.stringify(SPOKEN), CLAUMINI_TMP: path.join(work, 'runs'), ...env,
+  ...process.env, AGY: path.join(HERE, 'fake-agy.mjs'), FAKE_AGY_MODE: mode, FAKE_SPOKEN: JSON.stringify(SPOKEN), CLAUMINI_TMP: path.join(work, 'runs'),
+  HOME: home, USERPROFILE: home, CLAUMINI_MODEL: '', ...env,
 });
 function check(args, mode = 'narration', env = {}) {
   const r = spawnSync(process.execPath, [CHECK, ...args], { cwd: work, encoding: 'utf8', env: checkEnv(mode, env) });
@@ -91,6 +95,14 @@ test('plants whole words and recognises them in any script, however Gemini quote
     { text: 'Irmak Ilgaz Isparta Ihlamur Işıklı Ilıca', env: { FAKE_QUOTE_LOWER: 'tr' } },
     // Ukrainian, written with the apostrophe letter ʼ and quoted with ’.
     { text: 'пʼять мʼята пʼятниця сімʼя здоровʼя памʼять', env: { FAKE_QUOTE_APOSTROPHE: '\u2019' } },
+    // Uzbek, written with the okina ʻ and quoted with a plain apostrophe (every word long enough to be planted has one).
+    { text: 'Oʻqituvchi bogʻda toʻgʻri oʻquvchi qoʻshiq oʻzbek', env: { FAKE_QUOTE_APOSTROPHE: "'" } },
+    // German, quoted in capitals, where ß becomes SS (every word long enough to be planted has one).
+    { text: 'Die Straße große Grüße Füße heißt Spaß weiß', env: { FAKE_QUOTE_UPPER: 'de' } },
+    // Parts joined by an apostrophe are one word, never planted or replaced in half.
+    { text: "Je vois aujourd'hui l'Europe et Ankara'ya" },
+    // Gemini quotes "Windows11" as one token, which neither "Windows" nor anything planted in it would match.
+    { text: 'Seven brave Windows11 Ubuntu24 Fedora41 Debian12 sailors yesterday' },
   ];
   for (const { text, env = {} } of cases) {
     const controlText = put('control-words.txt', text);
@@ -104,6 +116,66 @@ test('plants whole words and recognises them in any script, however Gemini quote
       assert.equal(take.false_alarms.length, 0, JSON.stringify(take));
     }
   }
+});
+
+test('plants words in languages written without spaces, as the system\'s word list splits them', () => {
+  const segments = (text) => [...new Intl.Segmenter(undefined, { granularity: 'word' }).segment(text)].filter((s) => s.isWordLike).map((s) => s.segment);
+  const cases = [
+    '今天天气很好。我们去公园散步吧。', // Chinese
+    '今日は天気がいいので、公園を散歩します。', // Japanese: kanji, with grammar in hiragana (は, が, いい, ので, ます)
+    'วันนี้อากาศดีมาก เราไปเดินเล่นที่สวน', // Thai, with vowel signs that are not letters
+  ];
+  for (const text of cases) {
+    const controlText = put('control-unspaced.txt', text);
+    const spoken = JSON.stringify({ ...SPOKEN, 'AUDIO-control': text });
+    const words = segments(text);
+    for (let i = 0; i < 4; i++) {
+      const r = check(['--text', files.text, '--control', files.control, '--control-text', controlText, files.take1], 'narration', { FAKE_SPOKEN: spoken });
+      assert.equal(r.code, 0, `${text}: ${r.err}`);
+      const [take] = r.json().control.takes;
+      for (const w of [take.says, take.text_says]) {
+        assert.ok(words.includes(w), `${text}: "${w}" is one word, not a whole phrase`);
+        assert.ok([...w.replace(/\p{M}/gu, '')].length >= 2 && !/^[\p{Script=Hiragana}\u30FC]+$/u.test(w), `${text}: "${w}"`);
+      }
+      assert.equal(take.caught, true, JSON.stringify(take));
+      assert.equal(take.false_alarms.length, 0, JSON.stringify(take));
+    }
+  }
+});
+
+test('catches a planted Latin word between Chinese letters, and changes whole phrases of text in hiragana alone', () => {
+  const run = (text, name) => {
+    const r = check(['--text', files.text, '--control', files.control, '--control-text', put(name, text), files.take1], 'narration',
+      { FAKE_SPOKEN: JSON.stringify({ ...SPOKEN, 'AUDIO-control': text }) });
+    assert.equal(r.code, 0, `${text}: ${r.err}`);
+    return r.json().control.takes[0];
+  };
+  // The only words to plant here are the two Latin ones, each with Chinese letters right before and after it, or
+  // after the long-vowel mark ー, which belongs to no script of its own.
+  for (const [text, latin] of [['用Python写，用Google搜。', ['Google', 'Python']], ['ねーLinuxだよ、ほらーPythonもね。', ['Linux', 'Python']]]) {
+    for (let i = 0; i < 3; i++) {
+      const take = run(text, 'control-latin.txt');
+      assert.deepEqual([take.says, take.text_says].sort(), latin);
+      assert.equal(take.caught, true, JSON.stringify(take));
+      assert.equal(take.false_alarms.length, 0, JSON.stringify(take));
+    }
+  }
+  // The word list splits hiragana into grammar-sized pieces; the runs of letters between spaces are changed instead.
+  const phrases = ['きょうは', 'こうえんで', 'あそびましょう'];
+  for (let i = 0; i < 3; i++) {
+    const take = run('きょうは いい てんき です。 こうえんで あそびましょう。', 'control-kana.txt');
+    assert.ok(phrases.includes(take.says) && phrases.includes(take.text_says), JSON.stringify(take));
+    assert.equal(take.caught, true, JSON.stringify(take));
+    assert.equal(take.false_alarms.length, 0, JSON.stringify(take));
+  }
+});
+
+test('plants only words of four letters or more, counting letters, not the marks on them', () => {
+  // Only बहादुर has four letters; the others have three, with vowel signs that make them six or seven characters long.
+  const controlText = put('short-words.txt', 'नाविकों किनारे पहाड़ों बहादुर');
+  const r = check(['--text', files.text, '--control', files.control, '--control-text', controlText, files.take1]);
+  assert.equal(r.code, 2, r.err);
+  assert.match(r.err, /at least two different words of four or more letters/);
 });
 
 test('a finding makes the status "problems", whatever verdict Gemini gave', () => {
@@ -134,8 +206,13 @@ test('a stop signal also stops the Gemini run and removes the temporary files', 
 });
 
 test('fails, and prints no result, when ask_gemini.mjs is killed', () => {
-  const r = check(['--text', files.text, files.take1], 'kill-parent');
+  // These agy settings make ask_gemini.mjs print a warning first; the reason it ended must still be given.
+  const warned = path.join(work, 'home-warned');
+  mkdirSync(path.join(warned, '.gemini', 'antigravity-cli'), { recursive: true });
+  writeFileSync(path.join(warned, '.gemini', 'antigravity-cli', 'settings.json'), JSON.stringify({ toolPermission: 'always-proceed' }));
+  const r = check(['--text', files.text, files.take1], 'kill-parent', { HOME: warned, USERPROFILE: warned });
   assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /warning: .*toolPermission/);
   // Windows has no signals: a killed process simply ends with exit code 1.
   assert.match(r.err, process.platform === 'win32' ? /exited with code 1/ : /stopped by SIGKILL/);
   assert.equal(r.out, '');

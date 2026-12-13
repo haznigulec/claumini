@@ -7,6 +7,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { BILLED } from './billing.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SKILL_DIR = path.join(ROOT, 'skills', 'claumini');
@@ -98,4 +99,22 @@ test('the plugin manifests describe this skill', () => {
   assert.equal(market.plugins[0].version, undefined, 'the version lives only in plugin.json');
   assert.ok(existsSync(path.join(ROOT, 'skills', plugin.name, 'SKILL.md')), 'the plugin finds the skill at skills/<name>/SKILL.md');
   assert.match(read(path.join(ROOT, 'README.md')), new RegExp(`/plugin install ${plugin.name} --marketplace haznigulec/claumini`));
+});
+
+test('every list of the variables that bill something else is complete', () => {
+  // The scripts keep their own copies, so that each one also works when copied alone.
+  for (const rel of ['skills/claumini/scripts/run_claude.mjs', 'skills/claumini/scripts/doctor.mjs', 'examples/video-review/server.mjs']) {
+    const m = read(path.join(ROOT, rel)).match(/const PAID_ENV = \[([^\]]*)\]/);
+    assert.ok(m, `${rel} has a PAID_ENV list`);
+    assert.deepEqual([...m[1].matchAll(/'(\w+)'/g)].map((x) => x[1]), BILLED, rel);
+  }
+  const help = read(path.join(SKILL_DIR, 'scripts', 'run_claude.mjs')).split('\nimport ')[0];
+  const unattended = read(path.join(SKILL_DIR, 'references', 'unattended.md'));
+  const panel = read(path.join(SKILL_DIR, 'references', 'panel.md'));
+  for (const name of BILLED) {
+    assert.ok(help.includes(name), `run_claude.mjs --help names ${name}`);
+    assert.ok(panel.includes(`\`${name}\``), `references/panel.md names ${name}`);
+    assert.ok(unattended.includes(`-u ${name} `), `the env -u command in references/unattended.md removes ${name}`);
+    assert.ok(new RegExp(`Env:${name}[,\\s]`).test(unattended), `the PowerShell command in references/unattended.md removes ${name}`);
+  }
 });

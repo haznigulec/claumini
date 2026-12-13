@@ -21,9 +21,13 @@ import { fileURLToPath } from 'node:url';
 const AGY = process.env.AGY || 'agy';
 const CLAUDE = process.env.CLAUDE || 'claude';
 const RECOMMENDED_AGY = [1, 5, 28]; // sign-in status, quota and media fixes
-// What run_claude.mjs leaves out of Claude's environment, because with -p each of them wins over the plan login.
+// What run_claude.mjs leaves out of Claude's environment, because with -p each of them makes Claude Code use something
+// else than the plan login (the two federation variables count only together).
 const PAID_ENV = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
-  'ANTHROPIC_ORGANIZATION_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
+  'ANTHROPIC_ORGANIZATION_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD', 'CLAUDE_CODE_USE_MANTLE', 'CLAUDE_CODE_USE_GATEWAY'];
+// Also any newer CLAUDE_CODE_USE_ANTHROPIC_* switch. Names are compared without regard to case, as Windows does.
+const isPaid = (name) => PAID_ENV.includes(name.toUpperCase()) || /^CLAUDE_CODE_USE_ANTHROPIC_\w+$/i.test(name);
 
 // --help prints the comment at the top of this file, so the help and the file's own notes never disagree.
 function helpText() {
@@ -213,7 +217,7 @@ async function checkClaude() {
   if (installed.ok) {
     // Asked the way run_claude.mjs starts Claude: without the variables that would bill an API key or a cloud account.
     const plain = { ...process.env };
-    for (const name of PAID_ENV) delete plain[name];
+    for (const name of Object.keys(plain)) if (isPaid(name)) delete plain[name];
     const status = await tool(CLAUDE, ['auth', 'status', '--json'], plain);
     let info = {};
     try { info = JSON.parse(status.text.slice(status.text.indexOf('{'))); } catch { /* older versions print text */ }
@@ -222,8 +226,17 @@ async function checkClaude() {
     add('Claude Code signed in', 'optional', info.loggedIn === true,
       info.loggedIn ? `signed in with ${info.authMethod || 'an account'}${until}${where}` : status.text.slice(0, 300),
       `Run \`claude auth login\`${where ? ' with the same CLAUDE_CONFIG_DIR' : ''} in a terminal and sign in. This is a step for the person, not for Claude.${needed}`);
-    if (info.authMethod === 'api_key') {
-      add('Claude Code uses your plan', 'note', false, `uses an API key from ${info.apiKeySource || 'its settings'}`,
+    // Asked without those variables, another provider can only come from Claude Code's settings (an env block there).
+    if (info.authMethod === 'third_party' || (info.apiProvider && info.apiProvider !== 'firstParty')) {
+      add('Claude Code uses your plan', 'note', false, `sends its requests to ${info.apiProvider || 'a cloud provider'}`,
+        'Claude Code\'s settings switch it to another provider (a CLAUDE_CODE_USE_... variable in an env block), so claude -p '
+        + 'runs, run_claude.mjs\'s too, are billed on that cloud account. Remove it from the settings if you want your plan to be used.');
+    }
+    // A key from the settings: an env block, or an apiKeyHelper command (reported as its source even when a token
+    // decides the sign-in method).
+    const keySource = info.apiKeySource && info.apiKeySource !== 'none' ? info.apiKeySource : null;
+    if (info.authMethod === 'api_key' || info.authMethod === 'api_key_helper' || keySource) {
+      add('Claude Code uses your plan', 'note', false, `uses an API key from ${keySource || 'its settings'}`,
         'Its settings give Claude Code an API key (an apiKeyHelper or an env block), so claude -p runs, run_claude.mjs\'s too, are '
         + 'billed on the API. Remove it from the settings if you want your plan to be used.');
     }
@@ -234,8 +247,8 @@ async function checkClaude() {
     }
   }
   // With claude -p, a key or a cloud provider in the environment always wins over the plan login, and is billed.
-  const keys = PAID_ENV.filter((k) => process.env[k]);
-  add('No Anthropic API key in the environment', 'note', keys.length === 0, keys.length ? `${keys.join(', ')} set` : 'none set',
+  const keys = Object.keys(process.env).filter((k) => isPaid(k) && process.env[k]);
+  add('No Anthropic API key or cloud provider in the environment', 'note', keys.length === 0, keys.length ? `${keys.join(', ')} set` : 'none set',
     'claude -p would use this instead of your plan, billed per use. run_claude.mjs and the example panel leave it out of their runs; '
     + 'remove it from your environment if you start claude -p yourself and want your plan to be used.');
 }

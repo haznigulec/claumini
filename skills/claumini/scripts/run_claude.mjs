@@ -1,32 +1,40 @@
 #!/usr/bin/env node
 // Start Claude Code on one task with nobody watching, inside limits, and print one JSON result.
 //
-//   node run_claude.mjs --cwd ../wt/fix-42 --allow Read,Edit --allow "Bash(npm test *)" --task-file task.md
-//   node run_claude.mjs --cwd ../wt/fix-42 --allow Read,Edit,Write --schema fix-result.schema.json --minutes 45 < task.md
+//   node run_claude.mjs --cwd ../wt/fix-42 --allow Edit --allow "Bash(npm test *)" --task-file task.md
+//   node run_claude.mjs --cwd ../wt/fix-42 --allow Edit,Write --schema fix-result.schema.json --minutes 45 < task.md
 //
 // Options:
 //   --cwd <folder>       where Claude works (required): a git worktree made for this task, not the user's own checkout
-//   --allow <rules>      what Claude may do, repeatable or comma-separated: Read, Edit, Write, "Bash(npm test *)", ...
-//                        Anything else that needs approval is refused, because nobody is there to give it.
+//   --allow <rules>      what Claude may do, repeatable or comma-separated: Edit, Write, "Bash(npm test *)", ...
+//                        Anything else that needs approval is refused, because nobody is there to give it. Reading
+//                        the working folder needs no rule; a bare Read (or Edit, Write) rule reaches other folders too.
 //   --task-file <path>   the task; without it, the task is read from standard input
 //   --schema <path|name> a JSON Schema for the final answer; Claude Code checks it, and it comes back as "structured".
 //                        A name such as fix-result finds the schema bundled in ../schemas from any folder.
 //   --minutes <n>        wall-clock limit (default 30): Claude is then asked to stop, and stopped for good soon after
 //   --max-turns <n>      limit on agentic turns (default 50)
 //   --model <id>         a model for this run
-//   --use-api-key        keep API keys and cloud settings: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_PROFILE,
-//                        ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, CLAUDE_CODE_USE_BEDROCK, _VERTEX and
-//                        _FOUNDRY. By default they are removed: with -p they win over the plan login, and use is billed.
+//   --use-api-key        keep the variables that bill an API key or a cloud account instead of your plan:
+//                        ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_PROFILE, ANTHROPIC_FEDERATION_RULE_ID,
+//                        ANTHROPIC_ORGANIZATION_ID, CLAUDE_CODE_USE_BEDROCK, CLAUDE_CODE_USE_VERTEX,
+//                        CLAUDE_CODE_USE_FOUNDRY, CLAUDE_CODE_USE_ANTHROPIC_AWS, CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD,
+//                        CLAUDE_CODE_USE_MANTLE and CLAUDE_CODE_USE_GATEWAY. By default they are removed: with -p they
+//                        win over the plan login. A provider set in Claude Code's settings files still applies
+//                        (doctor.mjs says so).
 //   --quiet              do not print progress on stderr
 //   -h, --help           print this help
 //   -- <args>            anything after -- goes to claude as it is (for example --settings '{"disableAllHooks":true}')
 //
 // Claude runs with -p, --permission-mode dontAsk, --output-format stream-json --verbose, and a short note that nobody is
-// watching. Its progress (text and tool calls) is printed on stderr as it arrives. Unless BASH_MAX_TIMEOUT_MS is set,
-// it is set to 30 minutes, so that Claude can give a long command (such as ask_gemini.mjs) the time it needs. Set
+// watching. Its progress (text and tool calls) is printed on stderr as it arrives. Claude Code's Bash tool waits 2
+// minutes for a command unless the call asks for more, up to BASH_MAX_TIMEOUT_MS: unless that is set, it is set to 30
+// minutes, and the note tells Claude to ask for that much for a long command (such as ask_gemini.mjs). Set
 // CLAUDE_CONFIG_DIR to the automation's own settings folder if it signs in to a separate account
 // (references/unattended.md), and CLAUDE to the program if `claude` is not on PATH (a .js/.mjs path is run with Node;
 // the tests use this for a fake claude). Stopping this script (Ctrl+C, SIGTERM) stops Claude and what it started.
+// Before leaving a run alone, contain it as references/unattended.md shows: a container, or Claude Code's sandbox
+// and its write block in a settings file passed after --.
 //
 // Prints one JSON line on stdout whenever Claude produced a result, whatever the exit code:
 //   {"ok": true, "subtype": "success", "result": "<final text>", "structured": {...} | null, "turns": 12,
@@ -46,14 +54,20 @@ const CLAUDE = process.env.CLAUDE || 'claude';
 const EXIT = { ok: 0, failed: 1, usage: 2, signIn: 3, limit: 4, timeout: 5 };
 const USAGE = 'usage: node run_claude.mjs --cwd <folder> [--allow <rules>]... [--task-file <path>] [--schema <path|name>] '
   + '[--minutes <n>] [--max-turns <n>] [--model <id>] [--use-api-key] [--quiet] [-- <claude args>]';
-const NOTE = 'You are running unattended: nobody will answer questions or approve anything while you work. '
+const note = (maxMs) => 'You are running unattended: nobody will answer questions or approve anything while you work. '
   + 'Only the tools and commands on your allow list run; anything else is refused, so do not try a refused action another way. '
   + 'Run each shell command plainly, one per call: no VAR=value prefixes, no $(...), no chains with && or ;. '
+  + `A command that can take minutes, such as a Gemini check with ask_gemini.mjs, needs a timeout on its Bash call (up to ${maxMs} ms): `
+  + 'without one, the Bash tool stops waiting for it after 2 minutes. '
   + 'When you are done or blocked, end with a short summary: what you changed, how you checked it, and what is left.';
 const SIGN_IN = /not logged in|please run \/login|failed to authenticate|invalid api key|oauth token (?:expired|revoked)/i;
-// With -p, each of these wins over the plan login, and what Claude does is billed on the API or a cloud account.
+// With -p, each of these makes Claude Code use something other than the plan login (the two federation variables count
+// only together), and what Claude does is then billed on the API or a cloud account.
 const PAID_ENV = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
-  'ANTHROPIC_ORGANIZATION_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'];
+  'ANTHROPIC_ORGANIZATION_ID', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD', 'CLAUDE_CODE_USE_MANTLE', 'CLAUDE_CODE_USE_GATEWAY'];
+// Also any newer CLAUDE_CODE_USE_ANTHROPIC_* switch. Names are compared without regard to case, as Windows does.
+const isPaid = (name) => PAID_ENV.includes(name.toUpperCase()) || /^CLAUDE_CODE_USE_ANTHROPIC_\w+$/i.test(name);
 const SIGNALS = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 const LIMIT = /usage limit|hit your (?:usage )?limit|5-hour limit|weekly limit|credit balance (?:is )?too low/i;
 
@@ -187,17 +201,17 @@ async function main() {
   if (!task.trim()) throw new Stop(EXIT.usage, 'the task is empty');
 
   // One --allowedTools value, rules joined by commas: several separate values can stop newer versions from starting.
+  const env = { ...process.env };
+  if (!o['use-api-key']) for (const name of Object.keys(env)) if (isPaid(name)) delete env[name];
+  if (!env.BASH_MAX_TIMEOUT_MS) env.BASH_MAX_TIMEOUT_MS = '1800000';
   const rules = (o.allow || []).flatMap((a) => a.split(/,(?![^(]*\))/)).map((r) => r.trim()).filter(Boolean);
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'dontAsk',
-    '--max-turns', String(maxTurns), '--append-system-prompt', NOTE];
+    '--max-turns', String(maxTurns), '--append-system-prompt', note(env.BASH_MAX_TIMEOUT_MS)];
   if (rules.length) args.push('--allowedTools', rules.join(','));
   if (schema) args.push('--json-schema', JSON.stringify(schema));
   if (o.model) args.push('--model', o.model);
   args.push(...extra);
 
-  const env = { ...process.env };
-  if (!o['use-api-key']) for (const name of PAID_ENV) delete env[name];
-  if (!env.BASH_MAX_TIMEOUT_MS) env.BASH_MAX_TIMEOUT_MS = '1800000';
   const run = command(CLAUDE, args);
   const child = spawn(run.file, run.args, {
     cwd: path.resolve(o.cwd), env, windowsHide: true, windowsVerbatimArguments: Boolean(run.verbatim),

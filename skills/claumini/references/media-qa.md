@@ -2,6 +2,8 @@
 
 Gemini is the judge for what only a listener can tell: a mispronounced name, a wrong stress, an odd pause, a glitch, whether a video looks right. Many other checks are cheaper, faster and repeatable without any model. Run those first, and send Gemini only what is left.
 
+`scripts/` on this page is this skill's scripts folder. Run the scripts by their full path from the user's project, as SKILL.md shows, so that the file arguments stay relative to the project.
+
 Contents:
 
 - [Checks that need no model](#checks-that-need-no-model)

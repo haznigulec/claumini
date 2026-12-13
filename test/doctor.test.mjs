@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { BILLED, billedEnv, NEWER_SWITCH } from './billing.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DOCTOR = path.join(HERE, '../skills/claumini/scripts/doctor.mjs');
@@ -14,15 +15,18 @@ const work = mkdtempSync(path.join(os.tmpdir(), 'claumini-doctor-test-'));
 after(() => rmSync(work, { recursive: true, force: true }));
 
 const log = path.join(work, 'agy-call.json');
+const calls = path.join(work, 'agy-calls.jsonl');
 function doctor(env = {}, home = path.join(work, 'empty-home')) {
   mkdirSync(home, { recursive: true });
   rmSync(log, { force: true });
+  rmSync(calls, { force: true });
   const clean = { ...process.env };
   for (const k of Object.keys(clean)) if (/^(?:ANTHROPIC_|CLAUDE_CODE_USE_|GEMINI_API_KEY$|AGY_ADC_AUTH$|CLAUMINI_MODEL$|CLAUDE_CONFIG_DIR$)/.test(k)) delete clean[k];
   const r = spawnSync(process.execPath, [DOCTOR, '--json'], {
     encoding: 'utf8',
     env: {
-      ...clean, AGY: path.join(HERE, 'fake-agy.mjs'), CLAUDE: path.join(HERE, 'fake-claude.mjs'), FAKE_AGY_LOG: log, HOME: home, USERPROFILE: home, ...env,
+      ...clean, AGY: path.join(HERE, 'fake-agy.mjs'), CLAUDE: path.join(HERE, 'fake-claude.mjs'), FAKE_AGY_LOG: log, FAKE_AGY_CALLS: calls,
+      HOME: home, USERPROFILE: home, ...env,
     },
   });
   const report = JSON.parse(r.stdout);
@@ -37,6 +41,8 @@ function homeWith(name, settings, rules) {
   return home;
 }
 const lastAgyCall = () => JSON.parse(readFileSync(log, 'utf8')).args;
+const agyCalls = () => readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+const KEYS = 'No Anthropic API key or cloud provider in the environment';
 
 test('is ready when both tools are installed and signed in', () => {
   const r = doctor();
@@ -46,7 +52,8 @@ test('is ready when both tools are installed and signed in', () => {
   assert.equal(r.check('agy signed in').ok, true);
   assert.match(r.check('A Gemini model for media').detail, /gemini-4-neon-high/);
   assert.equal(r.check('Claude Code signed in').detail, 'signed in with claude.ai, until 2099-01-01');
-  assert.equal(r.check('No Anthropic API key in the environment').ok, true);
+  assert.equal(r.check(KEYS).ok, true);
+  assert.equal(r.check('Claude Code uses your plan'), undefined);
 });
 
 test('asks the person to sign in to agy, and says so in the exit code', () => {
@@ -67,7 +74,7 @@ test('notes an API key, a sign-in about to expire and agy settings that matter, 
   const soon = new Date(Date.now() + 2 * 86400000).toISOString();
   const r = doctor({ ANTHROPIC_API_KEY: 'sk-test', FAKE_CLAUDE_EXPIRES: soon, CLAUMINI_MODEL: 'some-other-model' }, home);
   assert.equal(r.code, 0, 'notes do not block');
-  assert.equal(r.check('No Anthropic API key in the environment').ok, false);
+  assert.equal(r.check(KEYS).ok, false);
   assert.equal(r.check('Claude Code sign-in not about to expire').ok, false);
   assert.equal(r.check('agy permission setting').detail, 'toolPermission: strict');
   assert.equal(r.check('agy AI credits').ok, false);
@@ -89,8 +96,12 @@ test('checks the Gemini API key instead of a sign-in when agy runs on one', () =
 });
 
 test('spends no model turn when agy sends slash commands to the model', () => {
+  // With no model saved anywhere, doctor would otherwise ask agy for its model with `-p /model`.
+  let r = doctor({}, homeWith('home-no-slash-no-model', { disableSlashCommands: true }));
+  assert.equal(r.code, 0, JSON.stringify(r.report, null, 2));
+  assert.deepEqual(agyCalls().filter((args) => args.includes('-p')), [], 'agy was never given a request');
   const home = homeWith('home-no-slash', { disableSlashCommands: true, model: 'Gemini 4 Neon (High)' });
-  let r = doctor({}, home);
+  r = doctor({}, home);
   assert.equal(r.code, 0, JSON.stringify(r.report, null, 2));
   assert.equal(r.check('A Gemini model for media').detail, 'saved in agy: Gemini 4 Neon (High)');
   assert.equal(lastAgyCall()[0], 'usage', 'no `-p /model` after `agy usage`');
@@ -116,11 +127,22 @@ test('checks the Claude sign-in the way run_claude.mjs uses it, without API keys
   // A key in the environment would make `claude auth status` say "signed in", although run_claude.mjs leaves it out.
   let r = doctor({ ANTHROPIC_API_KEY: 'sk-test', FAKE_CLAUDE_MODE: 'not-signed-in' });
   assert.equal(r.check('Claude Code signed in').ok, false);
-  assert.match(r.check('No Anthropic API key in the environment').detail, /ANTHROPIC_API_KEY/);
-  // A key that comes from Claude Code's own settings is used by every claude -p run.
-  r = doctor({ FAKE_CLAUDE_HELPER: '1' });
+  assert.match(r.check(KEYS).detail, /ANTHROPIC_API_KEY/);
+  // Every variable that bills something else is named, and none of them reaches `claude auth status`.
+  r = doctor(billedEnv());
+  assert.equal(r.check('Claude Code signed in').detail, 'signed in with claude.ai, until 2099-01-01');
+  assert.equal(r.check('Claude Code uses your plan'), undefined);
+  assert.deepEqual(r.check(KEYS).detail.replace(/ set$/, '').split(', ').sort(), [...BILLED, NEWER_SWITCH].sort(), 'each of them is named');
+  // A provider switched on in Claude Code's own settings applies whatever the environment says.
+  r = doctor({ FAKE_CLAUDE_PROVIDER: 'anthropicGoogleCloud' });
   assert.equal(r.check('Claude Code uses your plan').ok, false);
-  assert.match(r.check('Claude Code uses your plan').detail, /apiKeyHelper/);
+  assert.match(r.check('Claude Code uses your plan').detail, /anthropicGoogleCloud/);
+  // A key that comes from Claude Code's own settings is used by every claude -p run, also next to an auth token there.
+  for (const helper of ['1', 'beside-token']) {
+    r = doctor({ FAKE_CLAUDE_HELPER: helper });
+    assert.equal(r.check('Claude Code uses your plan')?.ok, false, helper);
+    assert.match(r.check('Claude Code uses your plan').detail, /apiKeyHelper/);
+  }
 });
 
 test('treats Claude Code as optional: only scripts that start Claude need its sign-in', () => {

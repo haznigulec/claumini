@@ -29,6 +29,15 @@ function tone(name, { seconds, gaps = [], lead = 0.15, tail = 0.15, amplitude = 
   assert.equal(r.status, 0, String(r.stderr));
   return file;
 }
+// A short black video with the recording as its sound, starting `offset` seconds after the picture. The sound stays
+// PCM, so no encoder adds silence of its own at either end.
+function video(name, audio, offset) {
+  const file = path.join(work, name);
+  const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=black:s=64x64:r=10:d=5',
+    '-itsoffset', String(offset), '-i', audio, '-map', '0:v', '-map', '1:a', '-c:v', 'mpeg4', '-c:a', 'pcm_s16le', file]);
+  assert.equal(r.status, 0, String(r.stderr));
+  return file;
+}
 function checks(args, env = {}) {
   const r = spawnSync(process.execPath, [CHECKS, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
   return { code: r.status, out: r.stdout, err: r.stderr, json: () => JSON.parse(r.stdout) };
@@ -82,6 +91,19 @@ test('flags a take that starts or ends in the middle of a sound', { skip: noFfmp
   const [result] = r.json().files;
   assert.ok(result.start_db > -35 && result.end_db > -35, JSON.stringify(result));
   assert.deepEqual(result.flags, ['cut_off_start', 'cut_off_end']);
+});
+
+test('measures a video by its sound, also when the sound starts after the picture', { skip: noFfmpeg }, () => {
+  const late = video('late.mov', tone('late-sound.wav', { seconds: 4, lead: 1 }), 0.5);
+  const abrupt = video('abrupt.mov', tone('abrupt-sound.wav', { seconds: 2, lead: 0 }), 0.06);
+  const r = checks([late, abrupt]);
+  assert.equal(r.code, 0, r.err);
+  const [a, b] = r.json().files;
+  assert.ok(near(a.lead_in_seconds, 1), `the silent second is the lead-in, not a pause: ${JSON.stringify(a)}`);
+  assert.deepEqual(a.pauses, []);
+  assert.deepEqual(a.flags, []);
+  assert.ok(b.start_db > -35, `the first 50 ms of sound are loud: ${JSON.stringify(b)}`);
+  assert.ok(b.flags.includes('cut_off_start'), JSON.stringify(b));
 });
 
 test('flags clipping and a true peak above -1 dBFS', { skip: noFfmpeg }, () => {

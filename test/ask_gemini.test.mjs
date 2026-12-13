@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync,
+  writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -189,6 +190,20 @@ test('says when the quota is used up (exit 4)', () => {
   assert.match(r.err, /agy usage/);
 });
 
+test('tells a timeout from a crash whose stack trace mentions timers', () => {
+  let r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'timed-out' });
+  assert.equal(r.code, 5, r.err);
+  assert.match(r.err, /agy timed out/);
+  // At the end of a sentence, and as Go's web client says it.
+  for (const said of ['Error: the request timed out.', 'net/http: request canceled (Client.Timeout exceeded while awaiting headers)']) {
+    r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'timed-out', FAKE_AGY_TIMEOUT_TEXT: said });
+    assert.equal(r.code, 5, `${said}: ${r.err}`);
+  }
+  r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'crash-in-timer' });
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, /no JSON answer \(exit code 1\)[\s\S]*_onTimeout/);
+});
+
 test('treats an envelope that reports an error as a failure', () => {
   const r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'reported-error' });
   assert.equal(r.code, 1, r.err);
@@ -219,6 +234,38 @@ test('comes back as soon as agy exits, even when a process it started keeps the 
     for (let i = 0; i < 40 && alive(helper); i++) await sleep(100);
     assert.ok(!alive(helper), 'the leftover process is stopped');
   }
+});
+
+test('a signal that comes after agy has exited still stops what agy started', { skip: process.platform === 'win32' && 'Windows has no signals to send' }, async () => {
+  const pidFile = path.join(work, 'late-helper.pid');
+  rmSync(pidFile, { force: true });
+  const run = startAsk(['--prompt', 'x', file('a.wav')], { CLAUMINI_TMP: runs, FAKE_AGY_MODE: 'helper-keeps-output', FAKE_AGY_PIDFILE: pidFile });
+  await until(() => existsSync(pidFile), 'agy has started its helper');
+  const helper = Number(readFileSync(pidFile, 'utf8'));
+  try {
+    await sleep(300); // agy exits right after starting it; the run still reads what the helper holds open
+    run.child.kill('SIGTERM');
+    const r = await run.done;
+    assert.equal(r.code, 143, r.err);
+    await until(() => !alive(helper), 'the process agy started was stopped too', 2000);
+    assert.deepEqual(readdirSync(runs), []);
+  } finally {
+    try { process.kill(helper, 'SIGKILL'); } catch { /* gone */ }
+  }
+});
+
+test('comes back even when a process agy started has left its process group and keeps the output open', async () => {
+  // Nothing ends such a process (on Windows, every process agy starts is like this): the script must stop reading.
+  const pidFile = path.join(work, 'detached-helper.pid');
+  rmSync(pidFile, { force: true });
+  const start = Date.now();
+  const r = ask(['--prompt', 'x', file('a.wav')], { FAKE_AGY_MODE: 'detached-helper-keeps-output', FAKE_AGY_PIDFILE: pidFile });
+  const took = Date.now() - start;
+  const helper = Number(readFileSync(pidFile, 'utf8'));
+  try { process.kill(helper); } catch { /* already gone */ }
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json().answer, 'fine');
+  assert.ok(took < 15000, `took ${took} ms, while the helper would have kept the output open for 30 seconds`);
 });
 
 test('fails on an empty answer', () => {
@@ -293,6 +340,18 @@ test('finds an image saved in the working folder', () => {
   const r = ask(['--image', target, '--prompt', 'x'], { FAKE_AGY_MODE: 'image-in-cwd' });
   assert.equal(r.code, 0, r.err);
   assert.ok(existsSync(target));
+  // agy's own copy went away with the run folder, so it is not named as a source.
+  assert.deepEqual(r.json(), { image: target });
+});
+
+test('never names a picture in the run folder as a source, even when agy names that folder by its real path', { skip: process.platform === 'win32' && 'symbolic links need extra rights on Windows' }, () => {
+  // The temporary folder is reached through a symbolic link (as macOS's /tmp is), and agy replies with the real path.
+  const linked = path.join(work, 'runs-link');
+  symlinkSync(runs, linked);
+  const target = path.join(work, 'linked.png');
+  const r = ask(['--image', target, '--prompt', 'x'], { FAKE_AGY_MODE: 'image-in-cwd', FAKE_IMAGE_REPLY: 'path', CLAUMINI_TMP: linked });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.json(), { image: target });
 });
 
 test('--keep-names keeps the order and the pairing, even for names that look like numbers', () => {
@@ -363,10 +422,17 @@ test('says when Google wants the account verified (exit 3), and when agy stopped
 });
 
 test('keeps other tools\' keys away from agy, but not Gemini\'s own', () => {
-  const r = ask(['--prompt', 'x', file('a.wav')],
-    { ANTHROPIC_API_KEY: 'a', ANTHROPIC_AUTH_TOKEN: 'b', GITHUB_TOKEN: 'c', OPENAI_API_KEY: 'd', GEMINI_API_KEY: 'e' });
+  const secret = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_ANYTHING', 'CLAUDE_CODE_OAUTH_TOKEN',
+    'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_SESSION_ACCESS_TOKEN', 'CLAUDE_TRUSTED_DEVICE_TOKEN',
+    'CLAUDE_CODE_CLIENT_KEY_PASSPHRASE', 'CLAUDE_SOME_SECRET', 'CLAUDE_SOME_PASSWORD', 'MCP_CLIENT_SECRET', 'OPENAI_API_KEY',
+    'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_BEARER_TOKEN_BEDROCK', 'GITHUB_TOKEN', 'GH_TOKEN', 'GH_ENTERPRISE_TOKEN',
+    'GITHUB_ENTERPRISE_TOKEN', 'NPM_TOKEN', 'NODE_AUTH_TOKEN'];
+  const kept = ['GEMINI_API_KEY', 'AWS_REGION', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_CLIENT_KEY', 'CLAUMINI_TEST_SETTING'];
+  const r = ask(['--prompt', 'x', file('a.wav')], Object.fromEntries([...secret, ...kept].map((name) => [name, 'x'])));
   assert.equal(r.code, 0, r.err);
-  assert.deepEqual(lastCall().keys, ['GEMINI_API_KEY']);
+  const { keys } = lastCall();
+  assert.deepEqual(secret.filter((name) => keys.includes(name)), [], 'none of these reaches agy');
+  assert.deepEqual(kept.filter((name) => !keys.includes(name)), [], 'the rest of the environment does');
 });
 
 test('warns about agy settings and models that do not suit these runs', () => {
@@ -474,40 +540,219 @@ test('finds an image that agy kept in a conversation folder, but never one from 
   assert.ok(!existsSync(path.join(work, 'which-cat.png')) && !existsSync(path.join(work, 'which-cat.jpg')));
 });
 
+// Starts ask_gemini.mjs without waiting for it; `done` resolves with its exit code and what it printed.
+function startAsk(args, env) {
+  const child = spawn(process.execPath, [ASK, ...args], { env: { ...process.env, AGY: FAKE, HOME: home, USERPROFILE: home, ...env } });
+  let out = '', err = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { err += d; });
+  return { child, done: new Promise((resolve) => { child.on('close', (code, signal) => resolve({ code, signal, out, err })); }) };
+}
+const readTimes = (times) => readFileSync(times, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).sort((x, y) => x.start - y.start);
+const readIf = (f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } };
+async function until(check, what, ms = 10000) {
+  for (const end = Date.now() + ms; !check();) {
+    if (Date.now() > end) assert.fail(`timed out waiting until ${what}`);
+    await sleep(25);
+  }
+}
+
 test('runs one agy at a time, and takes over a lock whose process is gone', async () => {
   const times = path.join(work, 'times.jsonl');
   rmSync(times, { force: true });
   const own = path.join(work, 'lock-runs');
-  const env = { ...process.env, AGY: FAKE, CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow', FAKE_AGY_TIMES: times, FAKE_AGY_DELAY_MS: '700' };
+  const env = { CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow', FAKE_AGY_TIMES: times, FAKE_AGY_DELAY_MS: '700' };
   const input = file('a.wav');
-  const start = () => new Promise((resolve) => {
-    const child = spawn(process.execPath, [ASK, '--prompt', 'x', input], { env });
-    let err = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (d) => { err += d; });
-    child.on('close', (code) => resolve({ code, err }));
-  });
-  const [a, b] = await Promise.all([start(), start()]);
+  const [a, b] = await Promise.all([startAsk(['--prompt', 'x', input], env).done, startAsk(['--prompt', 'x', input], env).done]);
   assert.equal(a.code, 0, a.err);
   assert.equal(b.code, 0, b.err);
   assert.match(a.err + b.err, /waiting for another Gemini run/);
-  const [first, second] = readFileSync(times, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).sort((x, y) => x.start - y.start);
+  const [first, second] = readTimes(times);
   assert.ok(second.start >= first.end, 'the second run started only after the first had finished');
 
   assert.deepEqual(readdirSync(own), [], 'both runs removed their folders and the lock');
 
   assert.match(a.err + b.err, /lock file .*agy\.lock/, 'the waiting message names the lock file');
 
+  const lock = path.join(own, 'agy.lock');
   const gone = spawnSync(process.execPath, ['-e', '']).pid;
-  writeFileSync(path.join(own, 'agy.lock'), JSON.stringify({ pid: gone, since: Date.now() }));
+  writeFileSync(lock, JSON.stringify({ pid: gone, since: Date.now() }));
+  // Run folders left by runs that were killed outright are removed; those of live processes, and others, are kept.
+  for (const name of [`run-${gone}-x1`, `run-${process.pid}-x2`, 'run-x3']) mkdirSync(path.join(own, name, 'inner'), { recursive: true });
   let r = ask(['--prompt', 'x', input], { CLAUMINI_TMP: own });
   assert.equal(r.code, 0, r.err);
-  assert.deepEqual(readdirSync(own), [], 'the lock is gone afterwards');
+  assert.deepEqual(readdirSync(own).sort(), [`run-${process.pid}-x2`, 'run-x3'], 'the lock is gone afterwards, and so is the dead run\'s folder');
+  for (const name of readdirSync(own)) rmSync(path.join(own, name), { recursive: true });
 
-  // A process that is alive but held the lock past its own deadline (a killed run whose id was reused, say).
-  writeFileSync(path.join(own, 'agy.lock'), JSON.stringify({ pid: process.pid, since: Date.now() - 3600000, until: Date.now() - 1000 }));
+  // A live holder is never taken over on the clock alone: after the computer slept, any deadline would seem past, and
+  // the lock file would seem untouched for as long as the computer slept.
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, since: Date.now() - 3600000, most: 1000, until: Date.now() - 1000 }));
+  const slept = new Date(Date.now() - 3600000);
+  utimesSync(lock, slept, slept);
+  r = ask(['--timeout', '0.05', '--prompt', 'x', input], { CLAUMINI_TMP: own });
+  assert.equal(r.code, 5, r.err);
+  assert.match(r.err, /still going after \d+ seconds, half of this run's time limit, so this run stopped before spending any quota/);
+  assert.ok(!existsSync(log), 'agy never ran');
+  // But one that has not touched the file for a while is gone, even if its process id now belongs to another program.
+  r = ask(['--prompt', 'x', input], { CLAUMINI_TMP: own, CLAUMINI_TEST_LOCK_STALL_MS: '1000' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /waiting for another Gemini run/);
+  assert.deepEqual(readdirSync(own), []);
+
+  // Only one waiter at a time may remove a lock that was left behind: while another holds the guard, it waits.
+  writeFileSync(lock, JSON.stringify({ pid: gone, since: Date.now() }));
+  mkdirSync(`${lock}.takeover`);
+  const waiter = startAsk(['--prompt', 'x', input], { CLAUMINI_TMP: own });
+  await sleep(1000);
+  assert.equal(JSON.parse(readFileSync(lock, 'utf8')).pid, gone, 'the left lock is still there while the guard is held');
+  rmSync(`${lock}.takeover`, { recursive: true });
+  r = await waiter.done;
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(readdirSync(own), []);
+  // A guard left by a waiter that was killed is removed after half a minute.
+  writeFileSync(lock, JSON.stringify({ pid: gone, since: Date.now() }));
+  mkdirSync(`${lock}.takeover`);
+  const old = new Date(Date.now() - 60000);
+  utimesSync(`${lock}.takeover`, old, old);
   r = ask(['--prompt', 'x', input], { CLAUMINI_TMP: own });
   assert.equal(r.code, 0, r.err);
+  assert.deepEqual(readdirSync(own), []);
+});
+
+test('a waiting run leaves a live holder alone, and gives up at half its time limit before agy starts', async () => {
+  const own = path.join(work, 'lock-live');
+  const input = file('live.wav');
+  // The holder touches the lock more often than a waiter would wait for a change.
+  const holder = startAsk(['--prompt', 'x', input], {
+    CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow', FAKE_AGY_DELAY_MS: '5000', FAKE_AGY_TIMES: path.join(work, 'times-live.jsonl'), CLAUMINI_TEST_LOCK_STALL_MS: '1000',
+  });
+  await until(() => existsSync(path.join(own, 'agy.lock')), 'the holder has the lock');
+  const waiterLog = path.join(work, 'live-waiter.json');
+  const waiter = await startAsk(['--timeout', '0.08', '--prompt', 'x', input],
+    { CLAUMINI_TMP: own, FAKE_AGY_LOG: waiterLog, CLAUMINI_TEST_LOCK_STALL_MS: '1000' }).done;
+  assert.equal(waiter.code, 5, waiter.err);
+  assert.match(waiter.err, /waiting for another Gemini run.*half of this run's time limit/s);
+  assert.ok(!existsSync(waiterLog), 'the waiter never started agy');
+  const h = await holder.done;
+  assert.equal(h.code, 0, h.err);
+  assert.deepEqual(readdirSync(own), []);
+});
+
+test('a lock file that looks untouched for an hour is not taken from a holder that is still beating', async () => {
+  // As after the computer slept: while a waiter waits, the file's time is set an hour back. With the real timings the
+  // holder touches it again within 5 seconds, so a waiter must have watched it unchanged for longer than that.
+  const own = path.join(work, 'lock-slept');
+  const times = path.join(work, 'times-slept.jsonl');
+  const lock = path.join(own, 'agy.lock');
+  const input = file('slept.wav');
+  const env = { CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow', FAKE_AGY_TIMES: times };
+  const holder = startAsk(['--timeout', '1', '--prompt', 'x', input], { ...env, FAKE_AGY_DELAY_MS: '6500' });
+  await until(() => (process.platform === 'win32' ? existsSync(lock) : /"agy":\d+/.test(readIf(lock))), 'agy runs under the lock');
+  const waiter = startAsk(['--timeout', '1', '--prompt', 'x', input], { ...env, FAKE_AGY_DELAY_MS: '100' });
+  let waiting = false;
+  waiter.child.stderr.on('data', (d) => { if (/waiting for another Gemini run/.test(d)) waiting = true; });
+  await until(() => waiting, 'the second run waits');
+  const slept = new Date(Date.now() - 3600000);
+  utimesSync(lock, slept, slept);
+  const [h, w] = await Promise.all([holder.done, waiter.done]);
+  assert.equal(h.code, 0, h.err);
+  assert.equal(w.code, 0, w.err);
+  const [first, second] = readTimes(times);
+  assert.ok(second.start >= first.end, 'the waiter\'s agy started only after the holder\'s had finished');
+  assert.deepEqual(readdirSync(own), []);
+});
+
+test('the next run waits for the agy of a run that was killed outright', { skip: process.platform === 'win32' && 'on Windows agy ends together with the run' }, async () => {
+  const own = path.join(work, 'lock-killed');
+  const times = path.join(work, 'times-killed.jsonl');
+  const input = file('killed.wav');
+  const env = { CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow', FAKE_AGY_TIMES: times, CLAUMINI_TEST_LOCK_STALL_MS: '1000' };
+  const lock = path.join(own, 'agy.lock');
+  const first = startAsk(['--prompt', 'x', input], { ...env, FAKE_AGY_DELAY_MS: '3000' });
+  await until(() => /"agy":\d+/.test(readIf(lock)), 'the lock names the running agy');
+  first.child.kill('SIGKILL'); // agy has a process group of its own, so it keeps running
+  await first.done;
+  const next = await startAsk(['--prompt', 'x', input], { ...env, FAKE_AGY_DELAY_MS: '100' }).done;
+  assert.equal(next.code, 0, next.err);
+  assert.match(next.err, /waiting for another Gemini run/);
+  const [killed, after] = readTimes(times);
+  assert.ok(after.start >= killed.end, 'the next agy started only after the killed run\'s agy had finished');
+  assert.deepEqual(readdirSync(own), [], 'the killed run\'s folder was removed too');
+});
+
+test('takes over the lock of a run killed outright once that run\'s whole time is up, even while its agy hangs', { skip: process.platform === 'win32' && 'on Windows agy ends together with the run' }, async () => {
+  const own = path.join(work, 'lock-hung');
+  const input = file('hung.wav');
+  const lock = path.join(own, 'agy.lock');
+  const env = { CLAUMINI_TMP: own, CLAUMINI_TEST_LOCK_STALL_MS: '1000' };
+  const first = startAsk(['--timeout', '0.05', '--prompt', 'x', input], { ...env, FAKE_AGY_MODE: 'hang' });
+  await until(() => /"agy":\d+/.test(readIf(lock)), 'the lock names the running agy');
+  const { agy } = JSON.parse(readFileSync(lock, 'utf8'));
+  try {
+    // While agy runs, the holder keeps touching the lock.
+    const named = statSync(lock).mtimeMs;
+    await until(() => statSync(lock).mtimeMs > named, 'the holder touches the lock', 3000);
+    first.child.kill('SIGKILL'); // agy has a process group of its own, so it keeps running
+    await first.done;
+    // Until that run's time would be up, its agy may still be at work: a waiter leaves the lock alone.
+    let r = await startAsk(['--timeout', '0.05', '--prompt', 'x', input], env).done;
+    assert.equal(r.code, 5, r.err);
+    assert.match(r.err, /half of this run's time limit/);
+    // Long after it (the file untouched for an hour), agy hangs: the lock is taken over, though agy is still there.
+    const old = new Date(Date.now() - 3600000);
+    utimesSync(lock, old, old);
+    assert.ok(alive(agy), 'the hung agy is still running');
+    r = await startAsk(['--timeout', '0.2', '--prompt', 'x', input], env).done;
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.err, /waiting for another Gemini run/);
+    assert.deepEqual(readdirSync(own), []);
+  } finally {
+    try { process.kill(-agy, 'SIGKILL'); } catch { /* gone */ }
+  }
+});
+
+test('a run stopped by a signal lets go of the lock only once its agy has stopped', { skip: process.platform === 'win32' && 'Windows has no signals to send' }, async () => {
+  const own = path.join(work, 'lock-signal');
+  const times = path.join(work, 'times-signal.jsonl');
+  const ready = path.join(work, 'signal-agy.pid');
+  const input = file('signal.wav');
+  const slowToStop = (ms) => ({ CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow-to-stop', FAKE_AGY_STOP_MS: ms, FAKE_AGY_TIMES: times, FAKE_AGY_PIDFILE: ready });
+  const first = startAsk(['--prompt', 'x', input], slowToStop('1500'));
+  await until(() => existsSync(ready), 'agy is ready to be stopped');
+  const next = startAsk(['--prompt', 'x', input], { CLAUMINI_TMP: own, FAKE_AGY_MODE: 'slow', FAKE_AGY_DELAY_MS: '100', FAKE_AGY_TIMES: times });
+  let waiting = false;
+  next.child.stderr.on('data', (d) => { if (/waiting for another Gemini run/.test(d)) waiting = true; });
+  await until(() => waiting, 'the next run waits for the lock');
+  first.child.kill('SIGTERM');
+  const stopped = await first.done;
+  assert.equal(stopped.code, 143, stopped.err);
+  const r = await next.done;
+  assert.equal(r.code, 0, r.err);
+  await until(() => readIf(times).trim().split('\n').length >= 2, 'both agy runs noted their times');
+  const [ended, after] = readTimes(times);
+  assert.ok(after.start >= ended.end, 'the next agy started only after the stopped one had ended');
+  assert.deepEqual(readdirSync(own), []);
+
+  // A copy of the signal that comes at once (a terminal's Ctrl+C reaches the caller too, which may pass it on) is not
+  // a second one: agy still gets its time to stop. A second signal does not wait.
+  rmSync(ready);
+  const again = startAsk(['--prompt', 'x', input], slowToStop('20000'));
+  await until(() => existsSync(ready), 'agy is ready to be stopped');
+  const agy = Number(readFileSync(ready, 'utf8'));
+  again.child.kill('SIGINT');
+  await sleep(100);
+  again.child.kill('SIGINT');
+  await sleep(1500);
+  assert.equal(again.child.exitCode, null, 'a copy of the first signal did not end the run');
+  assert.ok(alive(agy), 'agy still has its time to stop');
+  const sent = Date.now();
+  again.child.kill('SIGINT');
+  const quick = await again.done;
+  assert.equal(quick.code, 130, quick.err);
+  assert.ok(Date.now() - sent < 3000, 'it ended at once');
+  await until(() => !alive(agy), 'agy was stopped too', 3000);
   assert.deepEqual(readdirSync(own), []);
 });
 
